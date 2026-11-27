@@ -44,7 +44,6 @@ import {
 import {
 	buildChildBotStartMessage,
 	buildGroupJoinOnboardingMessages,
-	buildInChatControlPanelMessage,
 	buildMasterBotStartMessage,
 	decryptBotToken,
 	encryptBotToken,
@@ -62,6 +61,16 @@ import {
 	getLocalizedSubscriptionPackages,
 	resolveRequestLang,
 } from './api-i18n.js';
+import {
+	buildInteractivePanelView,
+	buildInteractivePromptMessage,
+	buildPvGroupSelectorView,
+	type InteractivePanelSnapshot,
+	LOCK_BY_SHORT_CODE,
+	PANEL_LOCK_ITEMS,
+	type PromptFieldKey,
+	resolveNaturalLockKey,
+} from './inline-panel.js';
 
 export { getApiMessage, resolveRequestLang };
 
@@ -361,6 +370,13 @@ export interface GroupRuntimeSettings {
 	floodWindowSec: number;
 	quietHoursActive: boolean;
 	adminUserIds: number[];
+	creatorUserId?: number;
+	adminCacheUpdatedAt?: number;
+	botPermissions?: {
+		can_delete_messages?: boolean;
+		can_restrict_members?: boolean;
+		can_pin_messages?: boolean;
+	};
 	fullSettings?: Record<string, any>;
 	analytics?: GroupAnalyticsData;
 	addCounterState?: GroupAddCounterState;
@@ -1496,14 +1512,27 @@ export async function callTelegramApi<T = any>(
 	method: string,
 	params: Record<string, any>,
 	token: string = BOT_TOKEN,
-): Promise<{ ok: boolean; result?: T; description?: string; error_code?: number }> {
+	retryCount: number = 0,
+): Promise<{
+	ok: boolean;
+	result?: T;
+	description?: string;
+	error_code?: number;
+	parameters?: { retry_after?: number; migrate_to_chat_id?: number };
+}> {
 	if (!token) {
 		return { ok: false, description: 'BOT_TOKEN missing' };
 	}
 
 	const bodyStr = JSON.stringify(params);
 
-	return new Promise((resolve) => {
+	const response = await new Promise<{
+		ok: boolean;
+		result?: T;
+		description?: string;
+		error_code?: number;
+		parameters?: { retry_after?: number; migrate_to_chat_id?: number };
+	}>((resolve) => {
 		const req = https.request(
 			{
 				hostname: 'api.telegram.org',
@@ -1528,7 +1557,10 @@ export async function callTelegramApi<T = any>(
 					try {
 						const json = JSON.parse(raw || '{}');
 						if (!json.ok) {
-							console.warn(`[Telegram API Error] ${method}:`, json.description);
+							const desc = String(json.description || '');
+							if (!desc.includes('message is not modified')) {
+								console.warn(`[Telegram API Error] ${method}:`, desc);
+							}
 						}
 						resolve(json);
 					} catch {
@@ -1551,23 +1583,46 @@ export async function callTelegramApi<T = any>(
 		req.write(bodyStr);
 		req.end();
 	});
+
+	// Respectful Telegram 429 Too Many Requests short backoff (up to 3s, max 1 retry)
+	if (
+		!response.ok &&
+		response.error_code === 429 &&
+		retryCount < 1 &&
+		typeof response.parameters?.retry_after === 'number' &&
+		response.parameters.retry_after > 0 &&
+		response.parameters.retry_after <= 3
+	) {
+		await new Promise((r) => setTimeout(r, (response.parameters?.retry_after || 1) * 1000));
+		return callTelegramApi<T>(method, params, token, retryCount + 1);
+	}
+
+	return response;
 }
 
 export const telegram = {
 	deleteMessage: (chatId: number | string, messageId: number, token?: string) =>
 		callTelegramApi('deleteMessage', { chat_id: chatId, message_id: messageId }, token),
 
-	sendMessage: (
+	deleteMessages: (chatId: number | string, messageIds: number[], token?: string) =>
+		callTelegramApi(
+			'deleteMessages',
+			{ chat_id: chatId, message_ids: messageIds.slice(0, 100) },
+			token,
+		),
+
+	sendMessage: async (
 		chatId: number | string,
 		text: string,
 		options: {
 			reply_to_message_id?: number;
 			reply_markup?: any;
 			parse_mode?: string;
+			disable_web_page_preview?: boolean;
 		} = {},
 		token?: string,
-	) =>
-		callTelegramApi(
+	) => {
+		const res = await callTelegramApi(
 			'sendMessage',
 			{
 				chat_id: chatId,
@@ -1575,9 +1630,111 @@ export const telegram = {
 				parse_mode: options.parse_mode ?? 'HTML',
 				reply_to_message_id: options.reply_to_message_id,
 				reply_markup: options.reply_markup,
+				disable_web_page_preview: options.disable_web_page_preview,
 			},
 			token,
+		);
+		// Fallback to plain text if broken HTML tags in user custom templates caused 400 parse error
+		if (
+			!res.ok &&
+			res.error_code === 400 &&
+			String(res.description || '')
+				.toLowerCase()
+				.includes("can't parse entities")
+		) {
+			return callTelegramApi(
+				'sendMessage',
+				{
+					chat_id: chatId,
+					text,
+					reply_to_message_id: options.reply_to_message_id,
+					reply_markup: options.reply_markup,
+					disable_web_page_preview: options.disable_web_page_preview,
+				},
+				token,
+			);
+		}
+		return res;
+	},
+
+	editMessageText: async (
+		chatId: number | string,
+		messageId: number,
+		text: string,
+		options: {
+			reply_markup?: any;
+			parse_mode?: string;
+			disable_web_page_preview?: boolean;
+		} = {},
+		token?: string,
+	) => {
+		const res = await callTelegramApi(
+			'editMessageText',
+			{
+				chat_id: chatId,
+				message_id: messageId,
+				text,
+				parse_mode: options.parse_mode ?? 'HTML',
+				reply_markup: options.reply_markup,
+				disable_web_page_preview: options.disable_web_page_preview ?? true,
+			},
+			token,
+		);
+		if (
+			!res.ok &&
+			res.error_code === 400 &&
+			String(res.description || '')
+				.toLowerCase()
+				.includes('message is not modified')
+		) {
+			return { ok: true, result: true };
+		}
+		if (
+			!res.ok &&
+			res.error_code === 400 &&
+			String(res.description || '')
+				.toLowerCase()
+				.includes("can't parse entities")
+		) {
+			return callTelegramApi(
+				'editMessageText',
+				{
+					chat_id: chatId,
+					message_id: messageId,
+					text,
+					reply_markup: options.reply_markup,
+					disable_web_page_preview: options.disable_web_page_preview ?? true,
+				},
+				token,
+			);
+		}
+		return res;
+	},
+
+	leaveChat: (chatId: number | string, token?: string) =>
+		callTelegramApi('leaveChat', { chat_id: chatId }, token),
+
+	pinChatMessage: (
+		chatId: number | string,
+		messageId: number,
+		disableNotification: boolean = true,
+		token?: string,
+	) =>
+		callTelegramApi(
+			'pinChatMessage',
+			{ chat_id: chatId, message_id: messageId, disable_notification: disableNotification },
+			token,
 		),
+
+	unpinChatMessage: (chatId: number | string, messageId?: number, token?: string) =>
+		callTelegramApi(
+			'unpinChatMessage',
+			messageId ? { chat_id: chatId, message_id: messageId } : { chat_id: chatId },
+			token,
+		),
+
+	banChatSenderChat: (chatId: number | string, senderChatId: number, token?: string) =>
+		callTelegramApi('banChatSenderChat', { chat_id: chatId, sender_chat_id: senderChatId }, token),
 
 	restrictChatMember: (
 		chatId: number | string,
@@ -2938,6 +3095,1493 @@ async function applyViolationPenaltyAndNotify(params: {
 	}
 }
 
+// ─── Edge-Case Runtime Caches, RBAC, Interactive Panel & PV Engine ─────────
+interface PendingPanelPrompt {
+	targetChatId: number;
+	fieldKey: PromptFieldKey;
+	returnView: string;
+	expiresAt: number;
+	panelChatId: number;
+	panelMessageId?: number;
+}
+
+const pvReplyCooldown = new Map<string, number>();
+const forcedNoticeCooldown = new Map<string, number>();
+const adminDenialRefreshCooldown = new Map<number, number>();
+const permissionAlertCooldown = new Map<number, number>();
+const pendingPanelPrompts = new Map<string, PendingPanelPrompt>();
+const ADMIN_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export function clearRuntimeEdgeCaseCaches(): void {
+	pvReplyCooldown.clear();
+	forcedNoticeCooldown.clear();
+	adminDenialRefreshCooldown.clear();
+	permissionAlertCooldown.clear();
+	pendingPanelPrompts.clear();
+	recentWelcomedUsers.clear();
+	recentAddEvents.clear();
+}
+
+// Periodic pruning of transient in-memory maps so long-running VPS stays lean
+if (process.env.NODE_ENV !== 'test' && !process.env.VITEST) {
+	setInterval(
+		() => {
+			const now = Date.now();
+			for (const [k, ts] of pvReplyCooldown.entries()) {
+				if (now - ts > 60_000) pvReplyCooldown.delete(k);
+			}
+			for (const [k, ts] of forcedNoticeCooldown.entries()) {
+				if (now - ts > 60_000) forcedNoticeCooldown.delete(k);
+			}
+			for (const [k, ts] of recentWelcomedUsers.entries()) {
+				if (now - ts > 60_000) recentWelcomedUsers.delete(k);
+			}
+			for (const [k, ts] of recentAddEvents.entries()) {
+				if (now - ts > 60_000) recentAddEvents.delete(k);
+			}
+			for (const [k, p] of pendingPanelPrompts.entries()) {
+				if (now > p.expiresAt) pendingPanelPrompts.delete(k);
+			}
+			if (userMessageHistory.size > 5000) userMessageHistory.clear();
+			if (userDuplicateHistory.size > 5000) userDuplicateHistory.clear();
+		},
+		5 * 60 * 1000,
+	).unref();
+}
+
+function getManagedGroupForChat(chatId: number): StoredManagedGroup | undefined {
+	for (const mg of managedGroupsStore.values()) {
+		if (mg.telegram_chat_id === chatId || mg.chat_id === chatId) return mg;
+	}
+	return undefined;
+}
+
+function findBoundChatIdForChildBot(childBotMeta?: StoredManagedBot): number | null {
+	if (!childBotMeta) return null;
+	const targetGid = childBotMeta.bound_group_id || childBotMeta.group_id;
+	if (targetGid) {
+		const mg = managedGroupsStore.get(targetGid);
+		if (mg && (mg.telegram_chat_id || mg.chat_id)) {
+			return Number(mg.telegram_chat_id || mg.chat_id);
+		}
+		for (const [cid, rt] of groupsStore.entries()) {
+			if (rt.groupId === targetGid || String(Math.abs(cid)) === targetGid) {
+				return cid;
+			}
+		}
+	}
+	for (const mg of managedGroupsStore.values()) {
+		if (mg.bot_id === childBotMeta.id && (mg.telegram_chat_id || mg.chat_id)) {
+			return Number(mg.telegram_chat_id || mg.chat_id);
+		}
+	}
+	return null;
+}
+
+async function refreshGroupAdmins(
+	chatId: number,
+	settings: GroupRuntimeSettings,
+	token: string,
+	force = false,
+): Promise<boolean> {
+	const now = Date.now();
+	if (!force && settings.adminUserIds.length > 0) {
+		if (!settings.adminCacheUpdatedAt) {
+			settings.adminCacheUpdatedAt = now;
+			return true;
+		}
+		if (now - settings.adminCacheUpdatedAt < ADMIN_CACHE_TTL_MS) {
+			return true;
+		}
+	}
+	const admins = await telegram.getChatAdministrators(chatId, token);
+	if (admins.ok && Array.isArray(admins.result)) {
+		settings.adminUserIds = admins.result.map((a) => a.user.id);
+		const creator = admins.result.find((a) => a.status === 'creator');
+		if (creator?.user?.id) {
+			settings.creatorUserId = creator.user.id;
+		}
+		settings.adminCacheUpdatedAt = now;
+		return true;
+	}
+	return false;
+}
+
+function isUserGroupOwnerOrAdmin(
+	chatId: number,
+	userId: number | undefined,
+	settings: GroupRuntimeSettings,
+	childBotMeta?: StoredManagedBot,
+): boolean {
+	if (!userId) return false;
+	if (settings.adminUserIds.includes(userId)) return true;
+	if (settings.creatorUserId && settings.creatorUserId === userId) return true;
+	const mg = getManagedGroupForChat(chatId);
+	if (mg?.owner_user_id && Number(mg.owner_user_id) === userId) return true;
+	if (childBotMeta?.owner_user_id && Number(childBotMeta.owner_user_id) === userId) {
+		const boundCid = findBoundChatIdForChildBot(childBotMeta);
+		if (!boundCid || boundCid === chatId) return true;
+	}
+	return false;
+}
+
+async function checkIsAdminWithFallbackRefresh(
+	chatId: number,
+	userId: number | undefined,
+	settings: GroupRuntimeSettings,
+	token: string,
+	childBotMeta?: StoredManagedBot,
+): Promise<boolean> {
+	if (!userId) return false;
+	if (settings.adminUserIds.length === 0) {
+		await refreshGroupAdmins(chatId, settings, token, true);
+	}
+	if (isUserGroupOwnerOrAdmin(chatId, userId, settings, childBotMeta)) {
+		return true;
+	}
+	// If denied on a potentially stale cache (older than 15s), refresh once so newly promoted admins aren't locked out
+	const now = Date.now();
+	const lastRefresh = adminDenialRefreshCooldown.get(chatId) || 0;
+	if (now - lastRefresh > 15_000) {
+		adminDenialRefreshCooldown.set(chatId, now);
+		const refreshed = await refreshGroupAdmins(chatId, settings, token, true);
+		if (refreshed) {
+			return isUserGroupOwnerOrAdmin(chatId, userId, settings, childBotMeta);
+		}
+	}
+	return false;
+}
+
+function findAdminGroupsForUser(userId: number): Array<{
+	chatId: number;
+	groupId: string;
+	title: string;
+}> {
+	const found = new Map<number, { chatId: number; groupId: string; title: string }>();
+	for (const mg of managedGroupsStore.values()) {
+		const cid = Number(mg.telegram_chat_id || mg.chat_id);
+		if (!cid) continue;
+		const rt = groupsStore.get(cid);
+		if (
+			Number(mg.owner_user_id) === userId ||
+			rt?.adminUserIds.includes(userId) ||
+			rt?.creatorUserId === userId
+		) {
+			found.set(cid, {
+				chatId: cid,
+				groupId: mg.id,
+				title: mg.title || mg.chat_title || rt?.chatTitle || 'Group',
+			});
+		}
+	}
+	for (const [cid, rt] of groupsStore.entries()) {
+		if (found.has(cid)) continue;
+		if (rt.adminUserIds.includes(userId) || rt.creatorUserId === userId) {
+			found.set(cid, {
+				chatId: cid,
+				groupId: rt.groupId,
+				title: rt.chatTitle || `Group ${rt.groupId}`,
+			});
+		}
+	}
+	return Array.from(found.values());
+}
+
+function migrateGroupChatId(oldChatId: number, newChatId: number): GroupRuntimeSettings {
+	const existingOld = groupsStore.get(oldChatId);
+	const target = groupsStore.get(newChatId);
+	let migrated: GroupRuntimeSettings;
+
+	if (existingOld && !target) {
+		existingOld.chatId = newChatId;
+		groupsStore.set(newChatId, existingOld);
+		groupsStore.delete(oldChatId);
+		migrated = existingOld;
+	} else if (existingOld && target) {
+		// Merge addCounterState & adminUserIds safely without data loss
+		target.adminUserIds = Array.from(
+			new Set([...target.adminUserIds, ...existingOld.adminUserIds]),
+		);
+		if (!target.creatorUserId && existingOld.creatorUserId) {
+			target.creatorUserId = existingOld.creatorUserId;
+		}
+		if (!target.addCounterState && existingOld.addCounterState) {
+			target.addCounterState = existingOld.addCounterState;
+		}
+		groupsStore.delete(oldChatId);
+		migrated = target;
+	} else {
+		migrated = getGroupSettings(newChatId);
+	}
+
+	for (const mg of managedGroupsStore.values()) {
+		if (mg.telegram_chat_id === oldChatId || mg.chat_id === oldChatId) {
+			mg.telegram_chat_id = newChatId;
+			mg.chat_id = newChatId;
+			mg.chat_type = 'supergroup';
+			mg.updated_at = new Date().toISOString();
+		}
+	}
+	for (const [key, val] of Array.from(userInviteCounter.entries())) {
+		if (key.startsWith(`${oldChatId}:`)) {
+			const uid = key.slice(`${oldChatId}:`.length);
+			userInviteCounter.set(`${newChatId}:${uid}`, val);
+			userInviteCounter.delete(key);
+		}
+	}
+	const prevWel = lastWelcomeMessageId.get(oldChatId);
+	if (prevWel !== undefined) {
+		lastWelcomeMessageId.set(newChatId, prevWel);
+		lastWelcomeMessageId.delete(oldChatId);
+	}
+	recordGroupAuditLog(migrated, `مهاجرت خودکار گروه به سوپرگروه (${oldChatId} -> ${newChatId})`, {
+		oldChatId,
+		newChatId,
+	});
+	savePersistentStore();
+	return migrated;
+}
+
+function buildPanelSnapshot(
+	settings: GroupRuntimeSettings,
+	inPrivateChat: boolean,
+	childBotMeta?: StoredManagedBot,
+): InteractivePanelSnapshot {
+	const full = settings.fullSettings || defaultFullSettings(settings.groupId);
+	const gen = full.general || {};
+	const acCfg = getEffectiveAddCounterConfig(settings);
+	const acState = getOrCreateAddCounterState(settings, acCfg.resetPeriodDays);
+	const leaderboard = buildAddCounterLeaderboard(settings, 10);
+	const trackedUsers = Object.values(acState.users);
+	const completedUsers =
+		acCfg.requiredCount > 0 ? trackedUsers.filter((u) => u.count >= acCfg.requiredCount).length : 0;
+	const analytics = getOrCreateGroupAnalytics(settings);
+	const today = getOrCreateDailyStatEntry(analytics);
+	const mg = getManagedGroupForChat(settings.chatId);
+
+	return {
+		chatId: settings.chatId,
+		groupId: mg?.id || settings.groupId,
+		chatTitle: settings.chatTitle,
+		lang: resolveBotLang(gen.language || settings.language || 'fa'),
+		inPrivateChat,
+		miniAppUrl: MINI_APP_URL,
+		botUsername: childBotMeta?.bot_username || mg?.bot_username || 'MiniGuardBot',
+		adminCount: settings.adminUserIds.length,
+		botEnabled: gen.botEnabled !== false,
+		emergencyLock: Boolean(settings.emergencyLock || full.quiet_hours?.emergencyLock),
+		removeLinks: settings.removeLinks,
+		floodLimit: Number(full.limits?.floodMessages ?? settings.floodLimit ?? 5),
+		floodWindowSec: Number(full.limits?.floodWindow ?? settings.floodWindowSec ?? 5),
+		quietHoursActive: Boolean(settings.quietHoursActive || full.quiet_hours?.enabled),
+		fullSettings: full,
+		addCounterCfg: acCfg,
+		addCounterStats: {
+			totalGroupAdds: acState.totalGroupAdds,
+			trackedUsers: trackedUsers.length,
+			completedUsers,
+			leaderboard: leaderboard.map((l) => ({ userId: l.userId, name: l.name, count: l.count })),
+		},
+		analytics: {
+			totalMessages: analytics.totalMessages,
+			spamBlocked: analytics.spamBlocked,
+			warningsIssued: analytics.warningsIssued,
+			mutedUsers: analytics.mutedUsers,
+			bannedUsers: analytics.bannedUsers,
+			activeUsersCount: Object.keys(analytics.topUsers).length,
+			todayMessages: today.total_messages,
+			todaySpam: today.spam_blocked,
+		},
+	};
+}
+
+function setContentLockFlag(
+	settings: GroupRuntimeSettings,
+	lockKey: string,
+	enabled: boolean,
+): void {
+	if (!settings.fullSettings) settings.fullSettings = defaultFullSettings(settings.groupId);
+	if (!settings.fullSettings.content_restrictions) {
+		settings.fullSettings.content_restrictions = defaultFullSettings(
+			settings.groupId,
+		).content_restrictions;
+	}
+	const cr = settings.fullSettings.content_restrictions;
+	const prev = cr[lockKey];
+	if (prev && typeof prev === 'object') {
+		cr[lockKey] = { ...prev, enabled };
+	} else {
+		cr[lockKey] = { enabled, window: 'Always', penalty: 'default' };
+	}
+	syncRuntimeFromFullSettings(settings);
+}
+
+async function applyInteractivePanelCallback(params: {
+	cb: any;
+	data: string;
+	targetChatId: number;
+	settings: GroupRuntimeSettings;
+	token: string;
+	childBotMeta?: StoredManagedBot;
+	inPrivateChat: boolean;
+}): Promise<void> {
+	const { cb, data, targetChatId, settings, token, childBotMeta, inPrivateChat } = params;
+	const fromId: number | undefined = cb.from?.id;
+	const panelChatId: number = cb.message?.chat?.id;
+	const panelMsgId: number | undefined = cb.message?.message_id;
+
+	if (!settings.fullSettings) settings.fullSettings = defaultFullSettings(settings.groupId);
+	const full = settings.fullSettings;
+	if (!full.general) full.general = defaultFullSettings(settings.groupId).general;
+	if (!full.limits) full.limits = defaultFullSettings(settings.groupId).limits;
+	if (!full.quiet_hours) full.quiet_hours = defaultFullSettings(settings.groupId).quiet_hours;
+	if (!full.mandatory_membership) {
+		full.mandatory_membership = defaultFullSettings(settings.groupId).mandatory_membership;
+	}
+	if (!full.custom_texts) full.custom_texts = defaultFullSettings(settings.groupId).custom_texts;
+	if (!full.content_restrictions) {
+		full.content_restrictions = defaultFullSettings(settings.groupId).content_restrictions;
+	}
+
+	const groupLang = resolveBotLang(full.general.language || settings.language || 'fa');
+	const t = (fa: string, ps: string, en: string) =>
+		groupLang === 'ps' ? ps : groupLang === 'fa' ? fa : en;
+
+	// Strip `ip:<chatId>:` prefix
+	const prefix = `ip:${targetChatId}:`;
+	const action = data.startsWith(prefix) ? data.slice(prefix.length) : data;
+	let nextView = 'main';
+	let toastText = getLocalizedCallbackNotice('ACTION_DONE', groupLang);
+	let showAlert = false;
+
+	// 1. Close Panel
+	if (action === 'close') {
+		if (fromId) {
+			pendingPanelPrompts.delete(`${panelChatId}:${fromId}`);
+		}
+		if (panelChatId && panelMsgId) {
+			await telegram.deleteMessage(panelChatId, panelMsgId, token);
+		}
+		await telegram.answerCallbackQuery(
+			cb.id,
+			t('پنل بسته شد.', 'پینل وتړل شو.', 'Panel closed.'),
+			false,
+			token,
+		);
+		return;
+	}
+
+	// 2. Interactive Prompt Triggers
+	if (action === 'pr:cancel') {
+		const promptKey = `${panelChatId}:${fromId}`;
+		const prev = pendingPanelPrompts.get(promptKey);
+		pendingPanelPrompts.delete(promptKey);
+		nextView = prev?.returnView || 'main';
+		toastText = t('ویرایش لغو شد.', 'سمون لغوه شو.', 'Editing cancelled.');
+	} else if (action.startsWith('pr:')) {
+		const fieldKey = action.slice(3) as PromptFieldKey;
+		const returnView =
+			fieldKey === 'addChannel' || fieldKey === 'addExempt'
+				? 'mand'
+				: fieldKey === 'addWord'
+					? 'lim'
+					: fieldKey === 'addCounterText' || fieldKey === 'addCounterCompleteText'
+						? 'txt'
+						: 'txt';
+		if (fromId && panelChatId) {
+			pendingPanelPrompts.set(`${panelChatId}:${fromId}`, {
+				targetChatId,
+				fieldKey,
+				returnView,
+				expiresAt: Date.now() + 5 * 60 * 1000,
+				panelChatId,
+				panelMessageId: panelMsgId,
+			});
+		}
+		const currentVal =
+			fieldKey === 'addChannel'
+				? (full.mandatory_membership.required_channels || []).join(', ')
+				: fieldKey === 'addExempt'
+					? (full.mandatory_membership.exemptions || []).join(', ')
+					: fieldKey === 'addWord'
+						? (full.content_restrictions.bannedWords || []).join(', ')
+						: String(full.custom_texts[fieldKey] || '');
+		const promptView = buildInteractivePromptMessage({
+			lang: groupLang,
+			chatId: targetChatId,
+			fieldKey,
+			groupTitle: settings.chatTitle,
+			currentValue: currentVal,
+		});
+		if (panelChatId && panelMsgId) {
+			await telegram.editMessageText(
+				panelChatId,
+				panelMsgId,
+				promptView.text,
+				{ reply_markup: promptView.reply_markup },
+				token,
+			);
+		}
+		await telegram.answerCallbackQuery(
+			cb.id,
+			t('متن جدید را در چت ارسال کنید.', 'نوی متن په چټ کې ولېږئ.', 'Send the new value in chat.'),
+			false,
+			token,
+		);
+		return;
+	} else if (action.startsWith('v:')) {
+		// 3. View Navigation
+		nextView = action.slice(2);
+		toastText = '';
+	} else if (action.startsWith('lk:')) {
+		// 4. Toggle Individual Content Lock
+		const [, shortCode, pageStr] = action.split(':');
+		const def = LOCK_BY_SHORT_CODE.get(shortCode);
+		nextView = `locks:${pageStr || '1'}`;
+		if (def) {
+			const curVal =
+				typeof full.content_restrictions[def.key] === 'boolean'
+					? full.content_restrictions[def.key]
+					: Boolean(full.content_restrictions[def.key]?.enabled);
+			setContentLockFlag(settings, def.key, !curVal);
+			recordGroupAuditLog(
+				settings,
+				`تغییر قفل ${def.labelFa}: ${!curVal ? 'فعال' : 'غیرفعال'}`,
+				{ key: def.key, enabled: !curVal },
+				fromId,
+			);
+			savePersistentStore();
+			toastText = !curVal
+				? t(
+						`🔒 قفل ${def.labelFa} فعال شد`,
+						`🔒 د ${def.labelPs} قلف فعال شو`,
+						`🔒 ${def.labelEn} locked`,
+					)
+				: t(
+						`🔓 قفل ${def.labelFa} باز شد`,
+						`🔓 د ${def.labelPs} قلف خلاص شو`,
+						`🔓 ${def.labelEn} unlocked`,
+					);
+		}
+	} else if (action.startsWith('lkb:')) {
+		// 4b. Bulk Content Locks
+		const [, mode, pageStr] = action.split(':');
+		nextView = `locks:${pageStr || '1'}`;
+		if (mode === 'media') {
+			for (const item of PANEL_LOCK_ITEMS) {
+				if (item.isMedia) setContentLockFlag(settings, item.key, true);
+			}
+			toastText = t(
+				'🔒 تمام قفل‌های رسانه فعال شدند.',
+				'🔒 ټولې رسنۍ قلف شوې.',
+				'🔒 All media locked.',
+			);
+		} else if (mode === 'none') {
+			for (const item of PANEL_LOCK_ITEMS) {
+				setContentLockFlag(settings, item.key, false);
+			}
+			toastText = t(
+				'🔓 تمام قفل‌های محتوا باز شدند.',
+				'🔓 ټول قلفونه خلاص شول.',
+				'🔓 All content locks disabled.',
+			);
+		}
+		recordGroupAuditLog(settings, `تغییر دسته‌جمعی قفل‌ها (${mode})`, { mode }, fromId);
+		savePersistentStore();
+	} else if (action.startsWith('ac:')) {
+		// 5. Add-Counter Controls
+		nextView = 'addc';
+		const acCfg = getEffectiveAddCounterConfig(settings);
+		const parts = action.split(':');
+		if (parts[1] === 't') {
+			const flag = parts[2];
+			if (flag === 'en') acCfg.enabled = !acCfg.enabled;
+			else if (flag === 'req') {
+				acCfg.requireTargetToChat = !acCfg.requireTargetToChat;
+				if (acCfg.requireTargetToChat && acCfg.requiredCount <= 0) acCfg.requiredCount = 5;
+			} else if (flag === 'prg') acCfg.sendProgressMessage = !acCfg.sendProgressMessage;
+			else if (flag === 'cmp') acCfg.sendCompletionMessage = !acCfg.sendCompletionMessage;
+			else if (flag === 'dup') acCfg.preventDuplicateReadd = !acCfg.preventDuplicateReadd;
+			else if (flag === 'bot') acCfg.ignoreBots = !acCfg.ignoreBots;
+			else if (flag === 'adm') acCfg.countAdmins = !acCfg.countAdmins;
+			else if (flag === 'lnk') acCfg.countInviteLinks = !acCfg.countInviteLinks;
+			full.add_counter = { ...acCfg };
+			syncAddCounterAndMandatory(settings, 'add_counter');
+			savePersistentStore();
+		} else if (parts[1] === 'step') {
+			const delta = Number(parts[2] || 0);
+			acCfg.requiredCount = Math.max(0, Math.min(500, acCfg.requiredCount + delta));
+			full.add_counter = { ...acCfg };
+			syncAddCounterAndMandatory(settings, 'add_counter');
+			savePersistentStore();
+			toastText = t(
+				`🎯 هدف ادشمار: ${acCfg.requiredCount}`,
+				`🎯 د اډشمېر هدف: ${acCfg.requiredCount}`,
+				`🎯 Target set to ${acCfg.requiredCount}`,
+			);
+		} else if (parts[1] === 'set') {
+			const val = Math.max(0, Math.min(500, Number(parts[2] || 0)));
+			acCfg.requiredCount = val;
+			full.add_counter = { ...acCfg };
+			syncAddCounterAndMandatory(settings, 'add_counter');
+			savePersistentStore();
+			toastText = t(`🎯 هدف ادشمار: ${val}`, `🎯 د اډشمېر هدف: ${val}`, `🎯 Target set to ${val}`);
+		} else if (parts[1] === 'del') {
+			const cycle = [0, 15, 30, 45, 60, 120];
+			const idx = cycle.indexOf(acCfg.autoDeleteSec);
+			acCfg.autoDeleteSec = cycle[(idx + 1) % cycle.length];
+			full.add_counter = { ...acCfg };
+			syncAddCounterAndMandatory(settings, 'add_counter');
+			savePersistentStore();
+			toastText = t(
+				`⏱ حذف خودکار: ${acCfg.autoDeleteSec}s`,
+				`⏱ اتومات حذف: ${acCfg.autoDeleteSec}s`,
+				`⏱ Auto-delete: ${acCfg.autoDeleteSec}s`,
+			);
+		} else if (parts[1] === 'rday') {
+			const cycle = [0, 1, 7, 30];
+			const idx = cycle.indexOf(acCfg.resetPeriodDays);
+			acCfg.resetPeriodDays = cycle[(idx + 1) % cycle.length];
+			full.add_counter = { ...acCfg };
+			syncAddCounterAndMandatory(settings, 'add_counter');
+			savePersistentStore();
+		} else if (parts[1] === 'rstexec') {
+			resetAddCounterState(settings);
+			recordGroupAuditLog(settings, 'صفر کردن کل آمار ادشمار از پنل شیشه‌ای', {}, fromId);
+			savePersistentStore();
+			toastText = t(
+				'♻️ آمار ادشمار کل گروه صفر شد!',
+				'♻️ د ټول ګروپ اډشمېر صفر شو!',
+				'♻️ All group add counts reset!',
+			);
+			showAlert = true;
+		}
+	} else if (action.startsWith('mn:')) {
+		// 6. Mandatory Membership Controls
+		nextView = 'mand';
+		if (action === 'mn:t:fj') {
+			full.mandatory_membership.force_join_enabled = !full.mandatory_membership.force_join_enabled;
+		} else if (action === 'mn:t:ver') {
+			full.mandatory_membership.verification_enabled =
+				!full.mandatory_membership.verification_enabled;
+		} else if (action === 'mn:clrch') {
+			full.mandatory_membership.required_channels = [];
+			full.mandatory_membership.force_join_enabled = false;
+			toastText = t(
+				'🗑️ لیست کانال‌های اجباری پاک شد.',
+				'🗑️ اجباري چینلونه پاک شول.',
+				'🗑️ Required channels cleared.',
+			);
+		} else if (action === 'mn:clrex') {
+			full.mandatory_membership.exemptions = [];
+			if (full.add_counter) full.add_counter.exemptions = [];
+			toastText = t(
+				'🗑️ لیست کاربران معاف پاک شد.',
+				'🗑️ معاف کاروونکي پاک شول.',
+				'🗑️ Exemptions cleared.',
+			);
+		}
+		syncAddCounterAndMandatory(settings, 'mandatory_membership');
+		savePersistentStore();
+	} else if (action.startsWith('lm:')) {
+		// 7. Anti-Flood & Limits
+		nextView = 'lim';
+		const parts = action.split(':');
+		if (parts[1] === 'fmsg') {
+			const delta = Number(parts[2] || 0);
+			const cur = Number(full.limits.floodMessages ?? settings.floodLimit ?? 5);
+			const next = Math.max(2, Math.min(30, cur + delta));
+			full.limits.floodMessages = next;
+			settings.floodLimit = next;
+			toastText = t(
+				`⚡ سقف رگباری: ${next} پیام`,
+				`⚡ د فلډ حد: ${next} پیغامونه`,
+				`⚡ Flood limit: ${next} msgs`,
+			);
+		} else if (parts[1] === 'fwin') {
+			const cycle = [5, 10, 15, 30, 60];
+			const cur = Number(full.limits.floodWindow ?? settings.floodWindowSec ?? 5);
+			const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+			full.limits.floodWindow = next;
+			settings.floodWindowSec = next;
+		} else if (parts[1] === 'dup') {
+			const cycle = [0, 2, 3, 5];
+			const cur = Number(full.limits.duplicateCount ?? 0);
+			full.limits.duplicateCount = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+		} else if (parts[1] === 'pen') {
+			const cycle = ['delete', 'warn', 'mute_1h', 'mute_24h', 'kick', 'ban'];
+			const cur = String(full.general.defaultPenalty || 'delete');
+			full.general.defaultPenalty = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+		} else if (parts[1] === 'mlen') {
+			const cycle = [0, 500, 1500, 3000];
+			const cur = Number(full.limits.maxLength ?? 0);
+			full.limits.maxLength = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+		} else if (parts[1] === 't' && parts[2] === 'aw') {
+			full.general.autoWarning = !full.general.autoWarning;
+		} else if (parts[1] === 'wth') {
+			const cycle = [2, 3, 5, 7];
+			const cur = Number(full.general.warningThreshold || 3);
+			full.general.warningThreshold = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+		} else if (parts[1] === 'clrw') {
+			full.content_restrictions.bannedWords = [];
+			full.content_restrictions.blacklist = [];
+			toastText = t(
+				'🗑️ لیست کلمات ممنوعه پاک شد.',
+				'🗑️ ممنوعه کلمې پاکې شوې.',
+				'🗑️ Banned words cleared.',
+			);
+		}
+		syncRuntimeFromFullSettings(settings);
+		savePersistentStore();
+	} else if (action.startsWith('qh:')) {
+		// 8. Quiet Hours & Emergency Lock
+		const isFromMain = action === 'qh:emg:main';
+		nextView = isFromMain ? 'main' : 'quiet';
+		if (action === 'qh:emg' || isFromMain) {
+			const nextEmg = !settings.emergencyLock;
+			settings.emergencyLock = nextEmg;
+			full.quiet_hours.emergencyLock = nextEmg;
+			recordGroupAuditLog(
+				settings,
+				`قفل اضطراری گروه: ${nextEmg ? 'فعال' : 'غیرفعال'}`,
+				{ emergencyLock: nextEmg },
+				fromId,
+			);
+			toastText = getLocalizedCallbackNotice(
+				nextEmg ? 'EMERGENCY_LOCKED' : 'EMERGENCY_UNLOCKED',
+				groupLang,
+			);
+			showAlert = true;
+		} else if (action === 'qh:en') {
+			const nextQh = !settings.quietHoursActive;
+			settings.quietHoursActive = nextQh;
+			full.quiet_hours.enabled = nextQh;
+			if (
+				nextQh &&
+				(!Array.isArray(full.quiet_hours.periods) || full.quiet_hours.periods.length === 0)
+			) {
+				full.quiet_hours.periods = [{ start: '23:00', end: '07:00' }];
+			}
+			toastText = getLocalizedCallbackNotice(
+				nextQh ? 'QUIET_HOURS_ENABLED' : 'QUIET_HOURS_DISABLED',
+				groupLang,
+			);
+		} else if (action === 'qh:ann') {
+			full.general.silentModeAnnouncements = full.general.silentModeAnnouncements === false;
+		} else if (action === 'qh:p:23:07') {
+			full.quiet_hours.periods = [{ start: '23:00', end: '07:00' }];
+			full.quiet_hours.enabled = true;
+			settings.quietHoursActive = true;
+		} else if (action === 'qh:p:00:08') {
+			full.quiet_hours.periods = [{ start: '00:00', end: '08:00' }];
+			full.quiet_hours.enabled = true;
+			settings.quietHoursActive = true;
+		} else if (action === 'qh:p:01:09') {
+			full.quiet_hours.periods = [{ start: '01:00', end: '09:00' }];
+			full.quiet_hours.enabled = true;
+			settings.quietHoursActive = true;
+		} else if (action === 'qh:p:clr') {
+			full.quiet_hours.periods = [];
+			full.quiet_hours.enabled = false;
+			settings.quietHoursActive = false;
+		}
+		savePersistentStore();
+	} else if (action.startsWith('gn:')) {
+		// 9. General Settings & Language
+		nextView = 'gen';
+		const parts = action.split(':');
+		if (parts[1] === 't') {
+			const k = parts[2];
+			if (k === 'bot') full.general.botEnabled = full.general.botEnabled === false;
+			else if (k === 'wel') full.general.welcomeMessage = full.general.welcomeMessage === false;
+			else if (k === 'wrn') full.general.warningMessage = full.general.warningMessage === false;
+			else if (k === 'hjl') {
+				const next = full.general.hideJoinLeave === false;
+				full.general.hideJoinLeave = next;
+				full.general.deleteSystemMessages = next;
+			} else if (k === 'adl') full.general.autoDeleteBot = full.general.autoDeleteBot === false;
+			else if (k === 'dcm')
+				full.general.autoDeleteAdminCommands = full.general.autoDeleteAdminCommands === false;
+			else if (k === 'ibn')
+				full.general.inlineActionButtons = full.general.inlineActionButtons === false;
+			else if (k === 'nat')
+				full.general.enablePersianNaturalCommands =
+					full.general.enablePersianNaturalCommands === false;
+			else if (k === 'rep')
+				full.general.publicReportCommand = full.general.publicReportCommand === false;
+		} else if (parts[1] === 'lg' && parts[2]) {
+			const nextLang = resolveBotLang(parts[2]);
+			full.general.language = nextLang;
+			settings.language = nextLang;
+		}
+		savePersistentStore();
+	} else if (action === 'tx:rstexec') {
+		// 10. Reset Custom Texts to Current Language Defaults
+		nextView = 'txt';
+		const pack = getBackendMinimalPack(groupLang);
+		full.custom_texts = {
+			...full.custom_texts,
+			welcomeText: pack.welcomeText,
+			warningText: pack.warningText,
+			rulesText: pack.rulesText,
+			silenceStartText: pack.silenceStartText,
+			silenceEndText: pack.silenceEndText,
+			forceJoinText: pack.forceJoinText,
+			forceAddText: pack.forceAddText,
+			addCounterText: pack.addCounterText,
+			addCounterCompleteText: pack.addCounterCompleteText,
+		};
+		savePersistentStore();
+		toastText = t(
+			'♻️ همه متن‌ها به پیش‌فرض بازنشانی شدند.',
+			'♻️ ټول متنونه اصلي حالت ته راوګرځېدل.',
+			'♻️ All texts reset to defaults.',
+		);
+		showAlert = true;
+	} else if (action.startsWith('act:')) {
+		// 11. Quick Admin Actions
+		const sub = action.slice(4);
+		if (sub === 'reload') {
+			await refreshGroupAdmins(targetChatId, settings, token, true);
+			nextView = 'main';
+			toastText = t(
+				`🔄 ${settings.adminUserIds.length} ادمین همگام‌سازی شد.`,
+				`🔄 ${settings.adminUserIds.length} اډمینان تازه شول.`,
+				`🔄 Synced ${settings.adminUserIds.length} admins.`,
+			);
+		} else if (sub === 'showrules') {
+			nextView = 'stats';
+			const pack = getBackendMinimalPack(groupLang);
+			const rawRules = resolveCustomTemplate(full.custom_texts?.rulesText, pack.rulesText);
+			const formattedRules = formatGroupTemplate(rawRules, {
+				user: cb.from?.first_name || 'Admin',
+				group: settings.chatTitle,
+			});
+			await sendAutoDeletingNotice(targetChatId, formattedRules, settings, token, 45);
+			toastText = t(
+				'📜 قوانین در گروه ارسال شد.',
+				'📜 قوانین په ګروپ کې ولېږل شول.',
+				'📜 Rules posted to group.',
+			);
+		} else if (sub === 'posttop') {
+			nextView = 'ac_top';
+			const pack = getBackendMinimalPack(groupLang);
+			const acCfg = getEffectiveAddCounterConfig(settings);
+			const topList = buildAddCounterLeaderboard(settings, 10);
+			const header = formatGroupTemplate(pack.topAddsHeader, { group: settings.chatTitle });
+			const medals = ['🥇', '🥈', '🥉'];
+			const body =
+				topList.length === 0
+					? pack.topAddsEmpty
+					: topList
+							.map((entry, idx) => {
+								const badge = medals[idx] || `${idx + 1}.`;
+								const goalTag =
+									acCfg.requiredCount > 0 ? ` (${entry.count}/${acCfg.requiredCount})` : '';
+								return `${badge} <b>${escapeHtml(entry.name)}</b> — <code>${entry.count}</code>${goalTag}`;
+							})
+							.join('\n');
+			await sendAutoDeletingNotice(targetChatId, `${header}\n${body}`, settings, token, 45);
+			toastText = t(
+				'🏆 جدول ادشمار در گروه ارسال شد.',
+				'🏆 جدول په ګروپ کې خپور شو.',
+				'🏆 Leaderboard posted to group.',
+			);
+		} else if (sub === 'purge25') {
+			nextView = 'stats';
+			if (!inPrivateChat && panelMsgId) {
+				const ids: number[] = [];
+				for (let i = 1; i <= 25; i++) {
+					if (panelMsgId - i > 0) ids.push(panelMsgId - i);
+				}
+				if (ids.length > 0) {
+					const batchRes = await telegram.deleteMessages(targetChatId, ids, token);
+					if (!batchRes.ok) {
+						for (const mid of ids) {
+							telegram.deleteMessage(targetChatId, mid, token).catch(() => {});
+						}
+					}
+				}
+			}
+			toastText = t(
+				'🧹 ۲۵ پیام اخیر پاکسازی شد.',
+				'🧹 ۲۵ وروستي پیغامونه پاک شول.',
+				'🧹 Purged last 25 messages.',
+			);
+		}
+	}
+
+	const snapshot = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+	const rendered = buildInteractivePanelView(snapshot, nextView);
+	if (panelChatId && panelMsgId) {
+		await telegram.editMessageText(
+			panelChatId,
+			panelMsgId,
+			rendered.text,
+			{ reply_markup: rendered.reply_markup },
+			token,
+		);
+	}
+	await telegram.answerCallbackQuery(cb.id, toastText || undefined, showAlert, token);
+}
+
+async function handlePendingPromptInput(params: {
+	chatId: number;
+	userId: number;
+	text: string;
+	token: string;
+	childBotMeta?: StoredManagedBot;
+	inPrivateChat: boolean;
+}): Promise<boolean> {
+	const { chatId, userId, text, token, childBotMeta, inPrivateChat } = params;
+	const key = `${chatId}:${userId}`;
+	const pending = pendingPanelPrompts.get(key);
+	if (!pending) return false;
+
+	if (Date.now() > pending.expiresAt) {
+		pendingPanelPrompts.delete(key);
+		return false;
+	}
+
+	const trimmed = text.trim();
+	if (!trimmed) return false;
+
+	const settings = getGroupSettings(pending.targetChatId);
+	if (!settings.fullSettings) settings.fullSettings = defaultFullSettings(settings.groupId);
+	const full = settings.fullSettings;
+	const groupLang = resolveBotLang(full.general?.language || settings.language || 'fa');
+	const t = (fa: string, ps: string, en: string) =>
+		groupLang === 'ps' ? ps : groupLang === 'fa' ? fa : en;
+
+	// Allow clean cancellation
+	const lower = trimmed.toLowerCase();
+	if (lower === '/cancel' || trimmed === 'لغو' || trimmed === 'انصراف' || trimmed === 'لغوه') {
+		pendingPanelPrompts.delete(key);
+		const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+		const view = buildInteractivePanelView(snap, pending.returnView);
+		await telegram.sendMessage(chatId, view.text, { reply_markup: view.reply_markup }, token);
+		return true;
+	}
+
+	// Re-verify caller is still owner/admin of target group before mutating
+	const stillAdmin = await checkIsAdminWithFallbackRefresh(
+		pending.targetChatId,
+		userId,
+		settings,
+		token,
+		childBotMeta,
+	);
+	pendingPanelPrompts.delete(key);
+	if (!stillAdmin) {
+		await telegram.sendMessage(
+			chatId,
+			t(
+				'⛔ دسترسی مدیریتی شما در این گروه تایید نشد.',
+				'⛔ په دې ګروپ کې ستاسو مدیریتي لاسرسی تایید نه شو.',
+				'⛔ Your admin privileges for this group could not be verified.',
+			),
+			{},
+			token,
+		);
+		return true;
+	}
+
+	let confirmMsg = '';
+	if (pending.fieldKey === 'addChannel') {
+		if (!full.mandatory_membership) {
+			full.mandatory_membership = defaultFullSettings(settings.groupId).mandatory_membership;
+		}
+		const cleanCh = trimmed.replace(/^https?:\/\/t\.me\//i, '@').split(/\s+/)[0];
+		const normalizedCh =
+			cleanCh.startsWith('@') || cleanCh.startsWith('-') ? cleanCh : `@${cleanCh}`;
+		const prev: string[] = Array.isArray(full.mandatory_membership.required_channels)
+			? full.mandatory_membership.required_channels
+			: [];
+		if (!prev.includes(normalizedCh)) {
+			full.mandatory_membership.required_channels = [...prev, normalizedCh];
+		}
+		full.mandatory_membership.force_join_enabled = true;
+		confirmMsg = t(
+			`✅ کانال اجباری <code>${escapeHtml(normalizedCh)}</code> اضافه و فعال شد.`,
+			`✅ اجباري چینل <code>${escapeHtml(normalizedCh)}</code> ورزیات او فعال شو.`,
+			`✅ Required channel <code>${escapeHtml(normalizedCh)}</code> added & enabled.`,
+		);
+	} else if (pending.fieldKey === 'addExempt') {
+		if (!full.mandatory_membership) {
+			full.mandatory_membership = defaultFullSettings(settings.groupId).mandatory_membership;
+		}
+		const cleanEx = trimmed.split(/\s+/)[0];
+		const prev: string[] = Array.isArray(full.mandatory_membership.exemptions)
+			? full.mandatory_membership.exemptions
+			: [];
+		if (!prev.includes(cleanEx)) {
+			full.mandatory_membership.exemptions = [...prev, cleanEx];
+		}
+		syncAddCounterAndMandatory(settings, 'mandatory_membership');
+		confirmMsg = t(
+			`🌟 کاربر <code>${escapeHtml(cleanEx)}</code> به لیست معافیت‌ها (VIP) اضافه شد.`,
+			`🌟 کاروونکی <code>${escapeHtml(cleanEx)}</code> د معافو (VIP) لېست ته ورزیات شو.`,
+			`🌟 Added <code>${escapeHtml(cleanEx)}</code> to VIP exemptions.`,
+		);
+	} else if (pending.fieldKey === 'addWord') {
+		if (!full.content_restrictions) {
+			full.content_restrictions = defaultFullSettings(settings.groupId).content_restrictions;
+		}
+		const newWords = trimmed
+			.split(/[,،\n]+/)
+			.map((w) => w.trim())
+			.filter(Boolean);
+		const prev: string[] = Array.isArray(full.content_restrictions.bannedWords)
+			? full.content_restrictions.bannedWords
+			: [];
+		full.content_restrictions.bannedWords = Array.from(new Set([...prev, ...newWords]));
+		confirmMsg = t(
+			`✅ تعداد ${newWords.length} کلمه ممنوعه اضافه شد (مجموع: ${full.content_restrictions.bannedWords.length}).`,
+			`✅ ${newWords.length} ممنوعه کلمې ورزیاتې شوې (ټول: ${full.content_restrictions.bannedWords.length}).`,
+			`✅ Added ${newWords.length} banned word(s) (Total: ${full.content_restrictions.bannedWords.length}).`,
+		);
+	} else {
+		if (!full.custom_texts) full.custom_texts = defaultFullSettings(settings.groupId).custom_texts;
+		full.custom_texts[pending.fieldKey] = trimmed.slice(0, 2000);
+		confirmMsg = t(
+			'✅ متن سفارشی با موفقیت ذخیره شد و بلافاصله فعال است!',
+			'✅ ځانګړی متن په بریالیتوب سره خوندي او فعال شو!',
+			'✅ Custom text saved and active immediately!',
+		);
+	}
+
+	recordGroupAuditLog(settings, `ویرایش مستقیم از پنل شیشه‌ای (${pending.fieldKey})`, {}, userId);
+	savePersistentStore();
+
+	const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+	const view = buildInteractivePanelView(snap, pending.returnView);
+	await telegram.sendMessage(
+		chatId,
+		`${confirmMsg}\n\n${view.text}`,
+		{ reply_markup: view.reply_markup },
+		token,
+	);
+	return true;
+}
+
+async function handlePrivateChatMessage(params: {
+	msg: any;
+	text: string;
+	fromUser: any;
+	token: string;
+	childBotMeta?: StoredManagedBot;
+	isEditedMessage: boolean;
+}): Promise<void> {
+	const { msg, text, fromUser, token, childBotMeta, isEditedMessage } = params;
+	const chatId: number = msg.chat.id;
+
+	// Edge cases: ignore bot-to-bot loops and edited messages in PV
+	if (!fromUser?.id || fromUser.is_bot || isEditedMessage) return;
+
+	// Track user metadata cleanly
+	const uidKey = String(fromUser.id);
+	const prevMeta = ownerUsersMeta[uidKey];
+	ownerUsersMeta[uidKey] = {
+		...prevMeta,
+		telegram_id: fromUser.id,
+		username: fromUser.username || prevMeta?.username || '',
+		first_name: fromUser.first_name || prevMeta?.first_name || 'کاربر',
+		last_name: fromUser.last_name || prevMeta?.last_name || '',
+		language_code: fromUser.language_code || prevMeta?.language_code || 'fa',
+		created_at: prevMeta?.created_at || new Date().toISOString(),
+	};
+	savePersistentStore();
+
+	// 1. Check active interactive prompt input first (e.g. editing custom texts or adding channel in PV)
+	if (text.trim()) {
+		const consumed = await handlePendingPromptInput({
+			chatId,
+			userId: fromUser.id,
+			text,
+			token,
+			childBotMeta,
+			inPrivateChat: true,
+		});
+		if (consumed) return;
+	}
+
+	const isChildBot = Boolean(childBotMeta && token !== BOT_TOKEN);
+	const boundChatId = isChildBot ? findBoundChatIdForChildBot(childBotMeta) : null;
+	const boundSettings = boundChatId ? getGroupSettings(boundChatId) : null;
+	const lang = resolveBotLang(
+		fromUser.language_code ||
+			boundSettings?.fullSettings?.general?.language ||
+			boundSettings?.language ||
+			'fa',
+	);
+	const t = (fa: string, ps: string, en: string) => (lang === 'ps' ? ps : lang === 'fa' ? fa : en);
+
+	// Normalize command (strip @botUsername suffix)
+	const trimmed = text.trim();
+	const normalizedCmd = trimmed.replace(/^([/!][a-zA-Z0-9_]+)@[a-zA-Z0-9_]+(\b)/i, '$1$2');
+	const lower = normalizedCmd.toLowerCase();
+
+	// 2. Handle `/start` and Deep Links (`/start panel_<groupId>`)
+	if (lower === '/start' || lower.startsWith('/start ')) {
+		const startArg = normalizedCmd.slice(6).trim();
+		if (startArg.startsWith('panel_')) {
+			const reqGroupId = startArg.slice('panel_'.length).trim();
+			const targetSettings = reqGroupId ? findRuntimeGroupByIdOrChatId(reqGroupId) : boundSettings;
+			if (targetSettings) {
+				const allowed = await checkIsAdminWithFallbackRefresh(
+					targetSettings.chatId,
+					fromUser.id,
+					targetSettings,
+					token,
+					childBotMeta,
+				);
+				if (!allowed) {
+					await telegram.sendMessage(
+						chatId,
+						t(
+							'⛔ <b>دسترسی غیرمجاز!</b>\nفقط مالک و ادمین‌های این گروه مجاز به باز کردن پنل تنظیمات هستند.',
+							'⛔ <b>غیرمجاز لاسرسی!</b>\nیوازې د دې ګروپ مالک او اډمینان د تنظیماتو پینل خلاصولای شي.',
+							'⛔ <b>Access Denied!</b>\nOnly the owner and admins of this group can open its settings panel.',
+						),
+						{},
+						token,
+					);
+					return;
+				}
+				const snap = buildPanelSnapshot(targetSettings, true, childBotMeta);
+				const view = buildInteractivePanelView(snap, 'main');
+				await telegram.sendMessage(chatId, view.text, { reply_markup: view.reply_markup }, token);
+				return;
+			}
+		}
+
+		if (isChildBot && childBotMeta) {
+			const childStart = buildChildBotStartMessage({
+				lang,
+				userFirstName: fromUser.first_name || 'کاربر',
+				groupTitle: childBotMeta.bound_group_title || childBotMeta.bot_name,
+				groupLink: childBotMeta.bound_group_link || 'https://t.me/MiniGuardBot',
+				miniAppUrl: MINI_APP_URL,
+			});
+			const customChildText = ownerSystemSettings.child_start_text
+				? formatGroupTemplate(String(ownerSystemSettings.child_start_text), {
+						user: fromUser.first_name || 'کاربر',
+						group: childBotMeta.bound_group_title || childBotMeta.bot_name,
+					})
+				: childStart.text;
+			const replyKeyboard = [...(childStart.reply_markup?.inline_keyboard || [])];
+			if (boundSettings) {
+				const isAdm = await checkIsAdminWithFallbackRefresh(
+					boundSettings.chatId,
+					fromUser.id,
+					boundSettings,
+					token,
+					childBotMeta,
+				);
+				if (isAdm) {
+					replyKeyboard.unshift([
+						{
+							text: t(
+								'🎛 پنل تنظیمات شیشه‌ای گروه (ادمین)',
+								'🎛 د ګروپ شیشه‌يي تنظیماتو پینل (اډمین)',
+								'🎛 Group Inline Settings Panel (Admin)',
+							),
+							callback_data: `ip:${boundSettings.chatId}:v:main`,
+						} as any,
+					]);
+				}
+			}
+			await telegram.sendMessage(
+				chatId,
+				customChildText,
+				{ reply_markup: { inline_keyboard: replyKeyboard } },
+				token,
+			);
+			return;
+		}
+
+		const startMsg = buildMasterBotStartMessage(lang, MINI_APP_URL);
+		const customMasterText = ownerSystemSettings.master_start_text
+			? String(ownerSystemSettings.master_start_text)
+			: startMsg.text;
+		await telegram.sendMessage(
+			chatId,
+			customMasterText,
+			{ reply_markup: startMsg.reply_markup },
+			token,
+		);
+		return;
+	}
+
+	// 3. Handle `/panel`, `/settings`, `تنظیمات`, `پنل`, `مدیریت` in PV
+	if (
+		lower === '/panel' ||
+		lower === '/settings' ||
+		lower === '/menu' ||
+		normalizedCmd === 'تنظیمات' ||
+		normalizedCmd === 'پنل' ||
+		normalizedCmd === 'پینل' ||
+		normalizedCmd === 'مدیریت' ||
+		normalizedCmd === 'گروه های من' ||
+		normalizedCmd === 'گروه‌های من'
+	) {
+		if (isChildBot && boundSettings) {
+			const isAdm = await checkIsAdminWithFallbackRefresh(
+				boundSettings.chatId,
+				fromUser.id,
+				boundSettings,
+				token,
+				childBotMeta,
+			);
+			if (!isAdm) {
+				await telegram.sendMessage(
+					chatId,
+					t(
+						`⛔ <b>دسترسی غیرمجاز!</b>\nتنظیمات گروه «${escapeHtml(boundSettings.chatTitle)}» منحصراً مخصوص مالک و ادمین‌های گروه است.`,
+						`⛔ <b>غیرمجاز لاسرسی!</b>\nد «${escapeHtml(boundSettings.chatTitle)}» ګروپ تنظیمات یوازې د مالک او اډمینانو لپاره دي.`,
+						`⛔ <b>Unauthorized!</b>\nSettings for "${escapeHtml(boundSettings.chatTitle)}" are restricted to the group owner and admins.`,
+					),
+					{},
+					token,
+				);
+				return;
+			}
+			const snap = buildPanelSnapshot(boundSettings, true, childBotMeta);
+			const view = buildInteractivePanelView(snap, 'main');
+			await telegram.sendMessage(chatId, view.text, { reply_markup: view.reply_markup }, token);
+			return;
+		}
+
+		// Master Bot PV: show group selector or direct panel if 1 group
+		const adminGroups = findAdminGroupsForUser(fromUser.id);
+		if (adminGroups.length === 1) {
+			const onlySettings = getGroupSettings(adminGroups[0].chatId, adminGroups[0].title);
+			const snap = buildPanelSnapshot(onlySettings, true, childBotMeta);
+			const view = buildInteractivePanelView(snap, 'main');
+			await telegram.sendMessage(chatId, view.text, { reply_markup: view.reply_markup }, token);
+			return;
+		}
+		const selector = buildPvGroupSelectorView({
+			lang,
+			groups: adminGroups,
+			miniAppUrl: MINI_APP_URL,
+		});
+		await telegram.sendMessage(
+			chatId,
+			selector.text,
+			{ reply_markup: selector.reply_markup },
+			token,
+		);
+		return;
+	}
+
+	// 4. Member-safe commands in Child Bot PV (`/myadds`, `/rules`, `/topadds`, `/stats`)
+	if (isChildBot && boundSettings) {
+		const boundFull = boundSettings.fullSettings || defaultFullSettings(boundSettings.groupId);
+		const pack = getBackendMinimalPack(lang);
+
+		if (
+			lower === '/myadds' ||
+			lower === '/adds' ||
+			normalizedCmd === 'آمار اد' ||
+			normalizedCmd === 'اد من' ||
+			normalizedCmd === 'ادهای من' ||
+			normalizedCmd === 'تعداد اد'
+		) {
+			const acCfg = getEffectiveAddCounterConfig(boundSettings);
+			const state = getOrCreateAddCounterState(boundSettings, acCfg.resetPeriodDays);
+			const rec = state.users[String(fromUser.id)];
+			const added = rec ? rec.count : getUserAddCount(boundSettings, fromUser.id);
+			const target = acCfg.requiredCount;
+			const fullName = `${fromUser.first_name || ''} ${fromUser.last_name || ''}`.trim() || 'کاربر';
+			const card = formatGroupTemplate(pack.myAddsCard, {
+				user: fullName,
+				name: fullName,
+				username: fromUser.username,
+				id: fromUser.id,
+				group: boundSettings.chatTitle,
+				lang,
+				added,
+				lifetime_added: rec?.lifetimeCount ?? added,
+				target,
+				number: target,
+				remain: target > 0 ? Math.max(0, target - added) : 0,
+				remainadd: target > 0 ? Math.max(0, target - added) : 0,
+				rank: getUserRankInAddCounter(boundSettings, fromUser.id),
+				total_group_adds: state.totalGroupAdds,
+			});
+			await telegram.sendMessage(chatId, card, {}, token);
+			return;
+		}
+
+		if (lower === '/rules' || normalizedCmd === 'قوانین' || normalizedCmd === 'اصول') {
+			const rawRules = resolveCustomTemplate(boundFull.custom_texts?.rulesText, pack.rulesText);
+			const formattedRules = formatGroupTemplate(rawRules, {
+				user: fromUser.first_name || 'کاربر',
+				group: boundSettings.chatTitle,
+			});
+			await telegram.sendMessage(chatId, formattedRules, {}, token);
+			return;
+		}
+
+		if (
+			lower === '/stats' ||
+			lower === '/topadds' ||
+			normalizedCmd === 'آمار' ||
+			normalizedCmd === 'برترین ادها'
+		) {
+			const isAdm = await checkIsAdminWithFallbackRefresh(
+				boundSettings.chatId,
+				fromUser.id,
+				boundSettings,
+				token,
+				childBotMeta,
+			);
+			if (!isAdm) {
+				await telegram.sendMessage(
+					chatId,
+					t(
+						'⛔ مشاهده آمار کامل گروه فقط برای مالک و ادمین‌ها مجاز است. برای دیدن آمار شخصی خود، دستور <code>/myadds</code> را ارسال کنید.',
+						'⛔ د ګروپ بشپړه احصایه یوازې د اډمینانو لپاره ده. د خپلې احصایې لپاره <code>/myadds</code> ولېږئ.',
+						'⛔ Full group stats are for admins only. Use <code>/myadds</code> to view your personal invite progress.',
+					),
+					{},
+					token,
+				);
+				return;
+			}
+			const snap = buildPanelSnapshot(boundSettings, true, childBotMeta);
+			const view = buildInteractivePanelView(
+				snap,
+				lower.includes('top') || normalizedCmd.includes('برترین') ? 'ac_top' : 'stats',
+			);
+			await telegram.sendMessage(chatId, view.text, { reply_markup: view.reply_markup }, token);
+			return;
+		}
+	}
+
+	// 5. Handle `/help` | `راهنما` | `کمک` | `مرسته` in PV
+	if (
+		lower === '/help' ||
+		normalizedCmd === 'راهنما' ||
+		normalizedCmd === 'کمک' ||
+		normalizedCmd === 'مرسته'
+	) {
+		const helpText = isChildBot
+			? t(
+					`📖 <b>راهنمای ربات مدیریت «${escapeHtml(childBotMeta?.bound_group_title || 'گروه')}»</b>\n\n` +
+						`• <b>در گروه (برای مالک و ادمین‌ها):</b> ارسال <code>تنظیمات</code> یا <code>/panel</code> جهت باز کردن پنل شیشه‌ای کامل\n` +
+						`• <b>دستورات مدیریتی (با ریپلای):</b> <code>بن</code>، <code>سکوت ۲ ساعت</code>، <code>اخطار</code>، <code>حذف</code>، <code>پاکسازی ۵۰</code>، <code>قفل لینک</code>، <code>تنظیم اد ۵</code>، <code>ریست اد</code>\n` +
+						`• <b>دستورات اعضا:</b> <code>/myadds</code> (آمار اد)، <code>/topadds</code> (برترین‌ها)، <code>/rules</code> (قوانین)\n` +
+						`• <b>در همین پیوی:</b> ادمین‌ها می‌توانند <code>/panel</code> بزنند و تنظیمات را بدون شلوغ کردن گروه تغییر دهند.`,
+					`📖 <b>د «${escapeHtml(childBotMeta?.bound_group_title || 'ګروپ')}» مدیریتي بوټ لارښود</b>\n\n` +
+						`• <b>په ګروپ کې (اډمینان):</b> <code>تنظیمات</code> یا <code>/panel</code> ولېږئ.\n` +
+						`• <b>د غړو کمانډونه:</b> <code>/myadds</code>، <code>/topadds</code>، <code>/rules</code>.\n` +
+						`• <b>همدلته په شخصي پیغام کې:</b> اډمینان کولای شي <code>/panel</code> ولېږي.`,
+					`📖 <b>Bot Help — ${escapeHtml(childBotMeta?.bound_group_title || 'Group')}</b>\n\n` +
+						`• <b>In Group (Owner/Admins):</b> Send <code>/panel</code> or <code>/settings</code> for the full interactive glass panel.\n` +
+						`• <b>Moderation (reply):</b> <code>/ban</code>, <code>/mute 2h</code>, <code>/warn</code>, <code>/kick</code>, <code>/purge 50</code>, <code>/lock links</code>, <code>/setadds 5</code>\n` +
+						`• <b>Members:</b> <code>/myadds</code>, <code>/topadds</code>, <code>/rules</code>\n` +
+						`• <b>Here in PM:</b> Admins can send <code>/panel</code> to manage everything privately.`,
+				)
+			: t(
+					`📖 <b>راهنمای پلتفرم MiniGuard (@MiniGuardBot)</b>\n\n` +
+						`• <code>/start</code> — شروع و ساخت ربات اختصاصی گروه\n` +
+						`• <code>/panel</code> یا <code>تنظیمات</code> — مدیریت شیشه‌ای گروه‌های شما همین‌جا در پیوی\n` +
+						`• در داخل گروه خود عبارت <code>تنظیمات</code> یا <code>پنل</code> را ارسال کنید تا پنل شیشه‌ای کامل (فقط برای مالک و ادمین‌ها) باز شود.`,
+					`📖 <b>د MiniGuard (@MiniGuardBot) لارښود</b>\n\n` +
+						`• <code>/start</code> — پیل او د خپل ځانګړي بوټ جوړول\n` +
+						`• <code>/panel</code> یا <code>تنظیمات</code> — همدلته په شخصي پیغام کې د خپلو ګروپونو مدیریت.`,
+					`📖 <b>MiniGuard (@MiniGuardBot) Help</b>\n\n` +
+						`• <code>/start</code> — Launch & create your dedicated group guard bot\n` +
+						`• <code>/panel</code> or <code>/settings</code> — Manage your groups with inline glass buttons right here in PM\n` +
+						`• Inside your group, send <code>/panel</code> (Owner & Admins only).`,
+				);
+
+		const kb: any[][] = [];
+		if (isChildBot && boundSettings) {
+			const isAdm = await checkIsAdminWithFallbackRefresh(
+				boundSettings.chatId,
+				fromUser.id,
+				boundSettings,
+				token,
+				childBotMeta,
+			);
+			if (isAdm) {
+				kb.push([
+					{
+						text: t(
+							'🎛 باز کردن پنل تنظیمات شیشه‌ای',
+							'🎛 شیشه‌يي تنظیماتو پینل خلاصول',
+							'🎛 Open Inline Control Panel',
+						),
+						callback_data: `ip:${boundSettings.chatId}:v:main`,
+					},
+				]);
+			}
+			if (childBotMeta?.bound_group_link) {
+				kb.push([
+					{
+						text: t('👥 بازگشت به گروه', '👥 ګروپ ته ستنېدل', '👥 Return to Group'),
+						url: childBotMeta.bound_group_link,
+					},
+				]);
+			}
+		} else {
+			kb.push([
+				{
+					text: t(
+						'🚀 باز کردن مینی‌اپ MiniGuard',
+						'🚀 MiniGuard مینی‌اپ خلاصول',
+						'🚀 Open MiniGuard App',
+					),
+					web_app: { url: MINI_APP_URL },
+				},
+			]);
+		}
+		await telegram.sendMessage(chatId, helpText, { reply_markup: { inline_keyboard: kb } }, token);
+		return;
+	}
+
+	// 6. Group-only moderation commands typed in PV (`/ban`, `/mute`, `/kick`, `/purge`, `/resetadds`, `/setadds`, etc.)
+	if (
+		/^([/!](ban|unban|mute|unmute|kick|warn|unwarn|purge|del|lock|unlock|resetadds|setadds|pin|unpin))\b/i.test(
+			lower,
+		)
+	) {
+		await telegram.sendMessage(
+			chatId,
+			t(
+				'ℹ️ این دستور مدیریتی فقط در داخل گروه (با ریپلای روی پیام کاربر) قابل اجراست.\nبرای تغییر تنظیمات گروه از همین‌جا، دستور <code>/panel</code> را ارسال کنید.',
+				'ℹ️ دا مدیریتي کمانډ یوازې په ګروپ کې کار کوي.\nد تنظیماتو لپاره همدلته <code>/panel</code> ولېږئ.',
+				'ℹ️ This moderation command only works inside a group (replying to a user).\nTo manage group settings from PM, send <code>/panel</code>.',
+			),
+			{},
+			token,
+		);
+		return;
+	}
+
+	// 7. Arbitrary PV messages (text, stickers, photos, voice, forwards, etc.) — throttled to prevent 429 abuse
+	const pvKey = `${childBotMeta?.id || 'master'}:${fromUser.id}`;
+	const now = Date.now();
+	const lastReply = pvReplyCooldown.get(pvKey) || 0;
+	if (now - lastReply < 3000) return;
+	pvReplyCooldown.set(pvKey, now);
+
+	if (isChildBot && childBotMeta) {
+		const isAdm = boundSettings
+			? await checkIsAdminWithFallbackRefresh(
+					boundSettings.chatId,
+					fromUser.id,
+					boundSettings,
+					token,
+					childBotMeta,
+				)
+			: false;
+		const groupNameSafe = escapeHtml(
+			childBotMeta.bound_group_title || childBotMeta.bot_name || 'گروه',
+		);
+		if (isAdm && boundSettings) {
+			await telegram.sendMessage(
+				chatId,
+				t(
+					`👋 سلام ادمین گرامی!\nمن ربات محافظ اختصاصی <b>«${groupNameSafe}»</b> هستم.\nبرای مدیریت کامل قفل‌ها، ادشمار، عضویت اجباری و متن‌ها از دکمه زیر یا دستور <code>/panel</code> استفاده کنید:`,
+					`👋 سلام درانه اډمینه!\nزه د <b>«${groupNameSafe}»</b> ګروپ ځانګړی بوټ یم.\nد بشپړ مدیریت لپاره لاندې تڼۍ کېکاږئ یا <code>/panel</code> ولېږئ:`,
+					`👋 Hello Admin!\nI am the dedicated guard bot for <b>${groupNameSafe}</b>.\nTap below or send <code>/panel</code> to manage all settings:`,
+				),
+				{
+					reply_markup: {
+						inline_keyboard: [
+							[
+								{
+									text: t(
+										'🎛 پنل تنظیمات شیشه‌ای گروه',
+										'🎛 د ګروپ شیشه‌يي پینل',
+										'🎛 Open Group Settings Panel',
+									),
+									callback_data: `ip:${boundSettings.chatId}:v:main`,
+								},
+							],
+							[
+								{
+									text: t(
+										'📱 باز کردن مینی‌اپ کامل',
+										'📱 بشپړ مینی‌اپ خلاصول',
+										'📱 Open Full Mini App',
+									),
+									web_app: { url: `${MINI_APP_URL}#/group/${boundSettings.groupId}` },
+								},
+							],
+						],
+					},
+				},
+				token,
+			);
+			return;
+		}
+
+		// Regular non-admin member messaging the Child Bot in PV
+		const memberButtons: any[][] = [];
+		if (childBotMeta.bound_group_link) {
+			memberButtons.push([
+				{
+					text: t('👥 بازگشت به گروه', '👥 ګروپ ته ستنېدل', '👥 Back to Group'),
+					url: childBotMeta.bound_group_link,
+				},
+			]);
+		}
+		memberButtons.push([
+			{
+				text: t(
+					'🤖 ساخت ربات اختصاصی در @MiniGuardBot',
+					'🤖 خپل ځانګړی بوټ جوړ کړئ (@MiniGuardBot)',
+					'🤖 Create Your Own Bot (@MiniGuardBot)',
+				),
+				url: 'https://t.me/MiniGuardBot',
+			},
+		]);
+		await telegram.sendMessage(
+			chatId,
+			t(
+				`🛡️ سلام <b>${escapeHtml(fromUser.first_name || 'کاربر')}</b>!\nمن ربات هوشمند مدیریت گروه <b>«${groupNameSafe}»</b> هستم و پیام‌های شخصی به ادمین‌ها ارسال نمی‌شود.\n\n• برای مشاهده آمار ادهای خودتان: <code>/myadds</code>\n• برای مشاهده قوانین گروه: <code>/rules</code>\n• برای دریافت راهنما: <code>/help</code>`,
+				`🛡️ سلام <b>${escapeHtml(fromUser.first_name || 'کارن')}</b>!\nزه د <b>«${groupNameSafe}»</b> ګروپ امنیتي بوټ یم.\n\n• د خپلو اډونو لیدل: <code>/myadds</code>\n• د ګروپ قوانین: <code>/rules</code>\n• لارښود: <code>/help</code>`,
+				`🛡️ Hi <b>${escapeHtml(fromUser.first_name || 'User')}</b>!\nI am the automated guard bot for <b>${groupNameSafe}</b> (private messages are not forwarded to admins).\n\n• Check your invite count: <code>/myadds</code>\n• View group rules: <code>/rules</code>\n• Help: <code>/help</code>`,
+			),
+			{ reply_markup: { inline_keyboard: memberButtons } },
+			token,
+		);
+		return;
+	}
+
+	// Master Bot arbitrary message in PV
+	await telegram.sendMessage(
+		chatId,
+		t(
+			`👋 سلام <b>${escapeHtml(fromUser.first_name || 'کاربر')}</b>!\nمن ربات هوشمند مدیریت گروه <b>MiniGuard</b> هستم.\n\n• برای مدیریت شیشه‌ای گروه‌هایتان دستور <code>/panel</code> یا <code>تنظیمات</code> را ارسال کنید.\n• برای ساخت ربات اختصاصی گروه و مشاهده راهنما از دکمه‌های زیر استفاده کنید:`,
+			`👋 سلام <b>${escapeHtml(fromUser.first_name || 'کارن')}</b>!\nزه د <b>MiniGuard</b> هوښیار مدیریتي بوټ یم.\n\n• د خپلو ګروپونو مدیریت لپاره <code>/panel</code> یا <code>تنظیمات</code> ولېږئ:`,
+			`👋 Hi <b>${escapeHtml(fromUser.first_name || 'User')}</b>!\nI am <b>MiniGuard</b>, your smart Telegram group management platform.\n\n• Send <code>/panel</code> to manage your groups with inline buttons, or launch the Mini App below:`,
+		),
+		{
+			reply_markup: {
+				inline_keyboard: [
+					[
+						{
+							text: t(
+								'🚀 باز کردن مینی‌اپ MiniGuard',
+								'🚀 MiniGuard مینی‌اپ خلاصول',
+								'🚀 Launch MiniGuard App',
+							),
+							web_app: { url: MINI_APP_URL },
+						},
+					],
+				],
+			},
+		},
+		token,
+	);
+}
+
 // ─── Telegram Update Handler ───────────────────────────────────────────────
 export async function processTelegramUpdate(
 	update: any,
@@ -2987,14 +4631,91 @@ export async function processTelegramUpdate(
 			return;
 		}
 
-		// 2. Handle Bot added to group (my_chat_member or message.new_chat_members)
+		// 1.5 Handle Channel Posts (so channel owners/admins can open inline settings panel in channels too)
+		if (update.channel_post) {
+			const cp = update.channel_post;
+			const chId = cp.chat?.id;
+			const chText = String(cp.text || cp.caption || '').trim();
+			if (chId && chText) {
+				const normalized = chText.replace(/^([/!][a-zA-Z0-9_]+)@[a-zA-Z0-9_]+(\b)/i, '$1$2');
+				const low = normalized.toLowerCase();
+				if (
+					low === '/panel' ||
+					low === '!panel' ||
+					low === '/settings' ||
+					low === '!settings' ||
+					normalized === 'تنظیمات' ||
+					normalized === 'پنل' ||
+					normalized === 'پینل'
+				) {
+					const settings = getGroupSettings(chId, cp.chat?.title);
+					await refreshGroupAdmins(chId, settings, token, settings.adminUserIds.length === 0);
+					await telegram.deleteMessage(chId, cp.message_id, token).catch(() => {});
+					const snap = buildPanelSnapshot(settings, false, childBotMeta);
+					const panelView = buildInteractivePanelView(snap, 'main');
+					await telegram.sendMessage(
+						chId,
+						panelView.text,
+						{ reply_markup: panelView.reply_markup },
+						token,
+					);
+				}
+			}
+			return;
+		}
+
+		// 2. Handle Bot added/updated/removed in group or channel (my_chat_member)
 		if (update.my_chat_member) {
 			const m = update.my_chat_member;
-			const status = m.new_chat_member?.status;
-			if (status === 'administrator' || status === 'member' || status === 'creator') {
-				const chatId = m.chat.id;
+			const chatId = m.chat?.id;
+			if (!chatId) return;
+			const oldStatus = m.old_chat_member?.status;
+			const newStatus = m.new_chat_member?.status;
+
+			// 2a. Bot removed or kicked -> clean transient tracking safely
+			if (newStatus === 'left' || newStatus === 'kicked') {
+				const detected = detectedChatsByToken.get(token);
+				if (detected?.chatId === chatId) {
+					detectedChatsByToken.delete(token);
+				}
+				const existing = groupsStore.get(chatId);
+				if (existing) {
+					recordGroupAuditLog(existing, `ربات از گروه خارج یا حذف شد (${newStatus})`, {
+						actor_id: m.from?.id,
+					});
+					savePersistentStore();
+				}
+				return;
+			}
+
+			if (newStatus === 'administrator' || newStatus === 'member' || newStatus === 'creator') {
+				// 2b. Strict 1-Bot-1-Group isolation guard for bound Child Bots
+				if (childBotMeta && token !== BOT_TOKEN) {
+					const boundChatId = findBoundChatIdForChildBot(childBotMeta);
+					if (boundChatId && boundChatId !== chatId) {
+						const isoLang = resolveBotLang(m.from?.language_code || 'fa');
+						const isoMsg =
+							isoLang === 'ps'
+								? '⛔ دا بوټ یوازې د یوه ځانګړي ګروپ لپاره قلف شوی دی او په نورو ګروپونو کې کار نه کوي.'
+								: isoLang === 'en'
+									? '⛔ This dedicated bot is strictly bound to another group (1 Bot = 1 Group). Leaving now.'
+									: '⛔ این ربات به‌صورت اختصاصی به یک گروه دیگر متصل است (قانون ایزوله ۱ ربات = ۱ گروه). ربات گروه را ترک می‌کند.';
+						await telegram.sendMessage(chatId, isoMsg, {}, token);
+						await telegram.leaveChat(chatId, token);
+						return;
+					}
+				}
+
 				const settings = getGroupSettings(chatId, m.chat.title);
-				const hasFullAdmin = status === 'administrator' || status === 'creator';
+				const hasFullAdmin = newStatus === 'administrator' || newStatus === 'creator';
+				const newMemberObj = m.new_chat_member || {};
+				if (newStatus === 'administrator') {
+					settings.botPermissions = {
+						can_delete_messages: newMemberObj.can_delete_messages !== false,
+						can_restrict_members: newMemberObj.can_restrict_members !== false,
+						can_pin_messages: Boolean(newMemberObj.can_pin_messages),
+					};
+				}
 
 				detectedChatsByToken.set(token, {
 					chatId,
@@ -3004,13 +4725,55 @@ export async function processTelegramUpdate(
 					updatedAt: Date.now(),
 				});
 
-				// Fetch admin user IDs
-				const adminsRes = await telegram.getChatAdministrators(chatId, token);
-				if (adminsRes.ok && Array.isArray(adminsRes.result)) {
-					settings.adminUserIds = adminsRes.result.map((a) => a.user.id);
+				// Refresh admin & creator cache
+				await refreshGroupAdmins(chatId, settings, token, true);
+
+				const wasAlreadyPresent =
+					oldStatus === 'member' || oldStatus === 'administrator' || oldStatus === 'creator';
+
+				// 2c. Detect Permission Downgrade while already in group -> alert owner in PM, do NOT re-spam onboarding
+				if (wasAlreadyPresent) {
+					if (
+						newStatus === 'member' ||
+						(newStatus === 'administrator' &&
+							(newMemberObj.can_delete_messages === false ||
+								newMemberObj.can_restrict_members === false))
+					) {
+						recordGroupAuditLog(
+							settings,
+							'⚠️ کاهش دسترسی‌های ادمین ربات در گروه تشخیص داده شد',
+							{
+								status: newStatus,
+								can_delete_messages: newMemberObj.can_delete_messages,
+								can_restrict_members: newMemberObj.can_restrict_members,
+								actor_id: m.from?.id,
+							},
+							m.from?.id,
+						);
+						savePersistentStore();
+						const nowMs = Date.now();
+						const lastAlert = permissionAlertCooldown.get(chatId) || 0;
+						const mg = getManagedGroupForChat(chatId);
+						const notifyTargetId =
+							settings.creatorUserId || mg?.owner_user_id || childBotMeta?.owner_user_id;
+						if (notifyTargetId && nowMs - lastAlert > 10 * 60 * 1000) {
+							permissionAlertCooldown.set(chatId, nowMs);
+							const pLang = resolveBotLang(
+								settings.fullSettings?.general?.language || settings.language || 'fa',
+							);
+							const alertTxt =
+								pLang === 'ps'
+									? `⚠️ <b>امنیتي خبرداری — ${escapeHtml(settings.chatTitle)}</b>\nد بوټ د حذف یا محدودولو واکونه کم شوي دي. مهرباني وکړئ د بوټ اډمین واکونه بېرته فعال کړئ.`
+									: pLang === 'en'
+										? `⚠️ <b>Bot Permission Alert — ${escapeHtml(settings.chatTitle)}</b>\nDelete or Restrict permissions were removed from the bot. Restore admin rights to keep firewall protection active.`
+										: `⚠️ <b>هشدار کاهش دسترسی ربات — ${escapeHtml(settings.chatTitle)}</b>\nدسترسی حذف پیام یا مسدودسازی ربات توسط یکی از ادمین‌ها برداشته شد. برای ادامه حفاظت فایروال، دسترسی‌های ادمین ربات را بازگردانید.`;
+							await telegram.sendMessage(notifyTargetId, alertTxt, {}, token).catch(() => {});
+						}
+					}
+					return;
 				}
 
-				// Send the 4-Message Automated Group Onboarding Sequence (with Owner custom overrides if set)
+				// 2d. Fresh Join -> Send the 4-Message Automated Group Onboarding Sequence (with Owner custom overrides if set)
 				const onboardingLang = resolveBotLang(
 					m.from?.language_code ||
 						settings.fullSettings?.general?.language ||
@@ -3033,93 +4796,136 @@ export async function processTelegramUpdate(
 				];
 
 				for (let idx = 0; idx < onboarding.length; idx++) {
-					const msg = onboarding[idx];
+					const oMsg = onboarding[idx];
 					const customOverride = String(customOnboardingOverrides[idx] || '').trim();
 					const finalText = customOverride
 						? formatGroupTemplate(customOverride, {
 								group: m.chat.title || 'این گروه',
 								bot: childBotMeta?.bot_username || 'MiniGuardBot',
 							})
-						: msg.text;
-					await telegram.sendMessage(chatId, finalText, { reply_markup: msg.reply_markup }, token);
+						: oMsg.text;
+					await telegram.sendMessage(chatId, finalText, { reply_markup: oMsg.reply_markup }, token);
 				}
 			}
 			return;
 		}
 
-		// 2.5 Handle Supergroup Member Join Events via chat_member update
+		// 2.5 Handle Supergroup Member Join & Live Admin Promotion/Demotion Events via chat_member update
 		if (update.chat_member) {
 			const cm = update.chat_member;
 			const chatId = cm.chat?.id;
 			const oldStatus = cm.old_chat_member?.status;
 			const newStatus = cm.new_chat_member?.status;
-			const joinedUser = cm.new_chat_member?.user;
-			if (
-				chatId &&
-				joinedUser &&
-				!joinedUser.is_bot &&
-				(oldStatus === 'left' || oldStatus === 'kicked' || !oldStatus) &&
-				(newStatus === 'member' || newStatus === 'restricted')
-			) {
+			const targetUser = cm.new_chat_member?.user;
+			if (chatId && targetUser) {
 				const settings = getGroupSettings(chatId, cm.chat?.title);
-				const acCfg = getEffectiveAddCounterConfig(settings);
-				await sendWelcomeForNewMember({
-					chatId,
-					chatTitle: cm.chat?.title || settings.chatTitle,
-					member: joinedUser,
-					settings,
-					token,
-				});
-				const actor = cm.from;
-				if (actor && actor.id !== joinedUser.id) {
-					await recordAndNotifyMemberAdds({
-						chatId,
-						inviter: actor,
-						addedMembers: [joinedUser],
-						settings,
-						inviterIsAdmin: settings.adminUserIds.includes(actor.id),
-						token,
-					});
+
+				// Live Admin Cache Sync on Promotion / Demotion
+				const wasAdminStatus = oldStatus === 'administrator' || oldStatus === 'creator';
+				const isNowAdminStatus = newStatus === 'administrator' || newStatus === 'creator';
+				if (isNowAdminStatus && !wasAdminStatus) {
+					if (!settings.adminUserIds.includes(targetUser.id)) {
+						settings.adminUserIds.push(targetUser.id);
+					}
+					if (newStatus === 'creator') settings.creatorUserId = targetUser.id;
+					settings.adminCacheUpdatedAt = Date.now();
 					savePersistentStore();
-				} else if (
-					acCfg.countInviteLinks &&
-					cm.invite_link?.creator &&
-					cm.invite_link.creator.id !== joinedUser.id
+				} else if (wasAdminStatus && !isNowAdminStatus) {
+					settings.adminUserIds = settings.adminUserIds.filter((id) => id !== targetUser.id);
+					settings.adminCacheUpdatedAt = Date.now();
+					savePersistentStore();
+				}
+
+				if (
+					!targetUser.is_bot &&
+					(oldStatus === 'left' || oldStatus === 'kicked' || !oldStatus) &&
+					(newStatus === 'member' || newStatus === 'restricted')
 				) {
-					await recordAndNotifyMemberAdds({
+					const acCfg = getEffectiveAddCounterConfig(settings);
+					await sendWelcomeForNewMember({
 						chatId,
-						inviter: cm.invite_link.creator,
-						addedMembers: [joinedUser],
+						chatTitle: cm.chat?.title || settings.chatTitle,
+						member: targetUser,
 						settings,
-						inviterIsAdmin: settings.adminUserIds.includes(cm.invite_link.creator.id),
 						token,
 					});
-					savePersistentStore();
+					const actor = cm.from;
+					if (actor && actor.id !== targetUser.id) {
+						await recordAndNotifyMemberAdds({
+							chatId,
+							inviter: actor,
+							addedMembers: [targetUser],
+							settings,
+							inviterIsAdmin: isUserGroupOwnerOrAdmin(chatId, actor.id, settings, childBotMeta),
+							token,
+						});
+						savePersistentStore();
+					} else if (
+						acCfg.countInviteLinks &&
+						cm.invite_link?.creator &&
+						cm.invite_link.creator.id !== targetUser.id
+					) {
+						await recordAndNotifyMemberAdds({
+							chatId,
+							inviter: cm.invite_link.creator,
+							addedMembers: [targetUser],
+							settings,
+							inviterIsAdmin: isUserGroupOwnerOrAdmin(
+								chatId,
+								cm.invite_link.creator.id,
+								settings,
+								childBotMeta,
+							),
+							token,
+						});
+						savePersistentStore();
+					}
 				}
 			}
 			return;
 		}
 
-		// 3. Handle Inline Keyboard Callbacks (/panel & violation moderation buttons)
+		// 3. Handle Inline Keyboard Callbacks (Interactive Glass Panel + Violation Moderation Buttons)
 		if (update.callback_query) {
 			const cb = update.callback_query;
-			const data = cb.data || '';
-			const fromId = cb.from?.id;
-			const chatId = cb.message?.chat?.id;
-			const settings = getGroupSettings(chatId);
+			const data = String(cb.data || '');
+			const fromId: number | undefined = cb.from?.id;
+			const msgChat = cb.message?.chat;
+			if (!msgChat?.id) {
+				await telegram.answerCallbackQuery(cb.id, undefined, false, token);
+				return;
+			}
+			const inPrivateChat = msgChat.type === 'private';
 
+			// Determine target group/channel chatId (supports PV-hosted glass panels via `ip:<targetChatId>:...`)
+			let targetChatId: number = msgChat.id;
+			if (data.startsWith('ip:')) {
+				const parsedTarget = Number(data.split(':')[1]);
+				if (Number.isFinite(parsedTarget) && parsedTarget !== 0) {
+					targetChatId = parsedTarget;
+				}
+			}
+			const settings = getGroupSettings(targetChatId);
+			const full = settings.fullSettings || defaultFullSettings(settings.groupId);
 			const groupLang = resolveBotLang(
-				settings.general?.language || settings.language || cb.from?.language_code || 'en',
+				full.general?.language || settings.language || cb.from?.language_code || 'fa',
 			);
 
-			const rbac = evaluateCallbackQueryRbac({
-				callerUserId: fromId,
-				adminUserIds: settings.adminUserIds,
-				callbackData: data,
-				lang: groupLang,
-			});
-
-			if (!rbac.allowed) {
+			// Strict Owner & Admin RBAC (with automatic cache hydration & throttled refresh-on-denial)
+			const isAllowedAdmin = await checkIsAdminWithFallbackRefresh(
+				targetChatId,
+				fromId,
+				settings,
+				token,
+				childBotMeta,
+			);
+			if (!isAllowedAdmin) {
+				const rbac = evaluateCallbackQueryRbac({
+					callerUserId: fromId || 0,
+					adminUserIds: [],
+					callbackData: data,
+					lang: groupLang,
+				});
 				await telegram.answerCallbackQuery(
 					cb.id,
 					rbac.answerCallbackAlertText || getApiMessage('FORBIDDEN_GROUP', groupLang),
@@ -3129,66 +4935,140 @@ export async function processTelegramUpdate(
 				return;
 			}
 
-			// In-Chat /panel State Machine Toggles
+			// 3a. Full Interactive Glass Control Panel (`ip:<chatId>:<action>`)
+			if (data.startsWith('ip:')) {
+				await applyInteractivePanelCallback({
+					cb,
+					data,
+					targetChatId,
+					settings,
+					token,
+					childBotMeta,
+					inPrivateChat,
+				});
+				return;
+			}
+
+			// 3b. Legacy `/panel` Quick Toggles (now synced with fullSettings & live editMessageText!)
 			if (data.startsWith('panel:locks:')) {
-				settings.removeLinks = !settings.removeLinks;
+				const nextLinks = !settings.removeLinks;
+				setContentLockFlag(settings, 'removeLinks', nextLinks);
 				recordGroupAuditLog(
 					settings,
-					`Toggle Link Lock: ${settings.removeLinks ? 'ENABLED' : 'DISABLED'}`,
-					{ removeLinks: settings.removeLinks },
+					`Toggle Link Lock: ${nextLinks ? 'ENABLED' : 'DISABLED'}`,
+					{ removeLinks: nextLinks },
 					fromId,
 				);
 				savePersistentStore();
+				if (cb.message?.message_id) {
+					const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+					const rendered = buildInteractivePanelView(snap, 'locks:1');
+					await telegram.editMessageText(
+						msgChat.id,
+						cb.message.message_id,
+						rendered.text,
+						{ reply_markup: rendered.reply_markup },
+						token,
+					);
+				}
 				await telegram.answerCallbackQuery(
 					cb.id,
-					getLocalizedCallbackNotice(
-						settings.removeLinks ? 'LINKS_LOCKED' : 'LINKS_UNLOCKED',
-						groupLang,
-					),
+					getLocalizedCallbackNotice(nextLinks ? 'LINKS_LOCKED' : 'LINKS_UNLOCKED', groupLang),
+					false,
+					token,
+				);
+			} else if (data.startsWith('panel:flood:')) {
+				if (cb.message?.message_id) {
+					const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+					const rendered = buildInteractivePanelView(snap, 'lim');
+					await telegram.editMessageText(
+						msgChat.id,
+						cb.message.message_id,
+						rendered.text,
+						{ reply_markup: rendered.reply_markup },
+						token,
+					);
+				}
+				await telegram.answerCallbackQuery(
+					cb.id,
+					getLocalizedCallbackNotice('ACTION_DONE', groupLang),
 					false,
 					token,
 				);
 			} else if (data.startsWith('panel:emergency:')) {
-				settings.emergencyLock = !settings.emergencyLock;
+				const nextEmg = !settings.emergencyLock;
+				settings.emergencyLock = nextEmg;
+				if (!full.quiet_hours) full.quiet_hours = defaultFullSettings(settings.groupId).quiet_hours;
+				full.quiet_hours.emergencyLock = nextEmg;
 				recordGroupAuditLog(
 					settings,
-					`Toggle Emergency Lock: ${settings.emergencyLock ? 'ENABLED' : 'DISABLED'}`,
-					{ emergencyLock: settings.emergencyLock },
+					`Toggle Emergency Lock: ${nextEmg ? 'ENABLED' : 'DISABLED'}`,
+					{ emergencyLock: nextEmg },
 					fromId,
 				);
 				savePersistentStore();
+				if (cb.message?.message_id) {
+					const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+					const rendered = buildInteractivePanelView(snap, 'main');
+					await telegram.editMessageText(
+						msgChat.id,
+						cb.message.message_id,
+						rendered.text,
+						{ reply_markup: rendered.reply_markup },
+						token,
+					);
+				}
 				await telegram.answerCallbackQuery(
 					cb.id,
 					getLocalizedCallbackNotice(
-						settings.emergencyLock ? 'EMERGENCY_LOCKED' : 'EMERGENCY_UNLOCKED',
+						nextEmg ? 'EMERGENCY_LOCKED' : 'EMERGENCY_UNLOCKED',
 						groupLang,
 					),
 					true,
 					token,
 				);
 			} else if (data.startsWith('panel:quiet:')) {
-				settings.quietHoursActive = !settings.quietHoursActive;
+				const nextQh = !settings.quietHoursActive;
+				settings.quietHoursActive = nextQh;
+				if (!full.quiet_hours) full.quiet_hours = defaultFullSettings(settings.groupId).quiet_hours;
+				full.quiet_hours.enabled = nextQh;
 				recordGroupAuditLog(
 					settings,
-					`Toggle Quiet Hours: ${settings.quietHoursActive ? 'ENABLED' : 'DISABLED'}`,
-					{ quietHoursActive: settings.quietHoursActive },
+					`Toggle Quiet Hours: ${nextQh ? 'ENABLED' : 'DISABLED'}`,
+					{ quietHoursActive: nextQh },
 					fromId,
 				);
 				savePersistentStore();
+				if (cb.message?.message_id) {
+					const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
+					const rendered = buildInteractivePanelView(snap, 'quiet');
+					await telegram.editMessageText(
+						msgChat.id,
+						cb.message.message_id,
+						rendered.text,
+						{ reply_markup: rendered.reply_markup },
+						token,
+					);
+				}
 				await telegram.answerCallbackQuery(
 					cb.id,
 					getLocalizedCallbackNotice(
-						settings.quietHoursActive ? 'QUIET_HOURS_ENABLED' : 'QUIET_HOURS_DISABLED',
+						nextQh ? 'QUIET_HOURS_ENABLED' : 'QUIET_HOURS_DISABLED',
 						groupLang,
 					),
 					false,
 					token,
 				);
+			} else if (data === 'mg:close') {
+				if (cb.message?.message_id) {
+					await telegram.deleteMessage(msgChat.id, cb.message.message_id, token);
+				}
+				await telegram.answerCallbackQuery(cb.id, undefined, false, token);
 			} else if (data.startsWith('mg:unmute:')) {
 				const targetId = Number(data.split(':')[2]);
 				if (targetId) {
 					await telegram.restrictChatMember(
-						chatId,
+						targetChatId,
 						targetId,
 						{
 							can_send_messages: true,
@@ -3208,10 +5088,83 @@ export async function processTelegramUpdate(
 						token,
 					);
 				}
-			} else if (data.startsWith('mg:ban:')) {
+			} else if (data.startsWith('mg:unban:')) {
 				const targetId = Number(data.split(':')[2]);
 				if (targetId) {
-					await telegram.banChatMember(chatId, targetId, { revoke_messages: true }, token);
+					await telegram.unbanChatMember(targetChatId, targetId, token);
+					await telegram.answerCallbackQuery(
+						cb.id,
+						groupLang === 'en' ? '✅ User unbanned.' : '✅ مسدودیت کاربر رفع شد.',
+						false,
+						token,
+					);
+				}
+			} else if (data.startsWith('mg:unwarn:')) {
+				const targetId = Number(data.split(':')[2]);
+				if (targetId) {
+					const analytics = getOrCreateGroupAnalytics(settings);
+					if (analytics.topUsers[String(targetId)]) {
+						analytics.topUsers[String(targetId)].warns = Math.max(
+							0,
+							analytics.topUsers[String(targetId)].warns - 1,
+						);
+					}
+					savePersistentStore();
+					await telegram.answerCallbackQuery(
+						cb.id,
+						groupLang === 'en' ? '💚 Warning forgiven.' : '💚 یک اخطار کاربر بخشیده شد.',
+						false,
+						token,
+					);
+				}
+			} else if (data.startsWith('mg:mute24h:') || data.startsWith('mg:report_mute:')) {
+				const targetId = Number(data.split(':')[2]);
+				if (targetId) {
+					if (isUserGroupOwnerOrAdmin(targetChatId, targetId, settings, childBotMeta)) {
+						await telegram.answerCallbackQuery(
+							cb.id,
+							groupLang === 'en'
+								? '⛔ Cannot mute a group admin or owner!'
+								: '⛔ امکان سکوت کردن ادمین یا مالک گروه وجود ندارد!',
+							true,
+							token,
+						);
+						return;
+					}
+					const until = Math.floor(Date.now() / 1000) + 86400;
+					await telegram.restrictChatMember(
+						targetChatId,
+						targetId,
+						{ can_send_messages: false },
+						until,
+						token,
+					);
+					const analytics = getOrCreateGroupAnalytics(settings);
+					analytics.mutedUsers++;
+					getOrCreateDailyStatEntry(analytics).muted_users++;
+					savePersistentStore();
+					await telegram.answerCallbackQuery(
+						cb.id,
+						groupLang === 'en' ? '🔇 User muted for 24h.' : '🔇 کاربر به مدت ۲۴ ساعت سکوت شد.',
+						false,
+						token,
+					);
+				}
+			} else if (data.startsWith('mg:ban:') || data.startsWith('mg:report_ban:')) {
+				const targetId = Number(data.split(':')[2]);
+				if (targetId) {
+					if (isUserGroupOwnerOrAdmin(targetChatId, targetId, settings, childBotMeta)) {
+						await telegram.answerCallbackQuery(
+							cb.id,
+							groupLang === 'en'
+								? '⛔ Cannot ban a group admin or owner!'
+								: '⛔ امکان مسدودسازی ادمین یا مالک گروه وجود ندارد!',
+							true,
+							token,
+						);
+						return;
+					}
+					await telegram.banChatMember(targetChatId, targetId, { revoke_messages: true }, token);
 					const analytics = getOrCreateGroupAnalytics(settings);
 					analytics.bannedUsers++;
 					getOrCreateDailyStatEntry(analytics).banned_users++;
@@ -3223,6 +5176,47 @@ export async function processTelegramUpdate(
 						token,
 					);
 				}
+			} else if (data.startsWith('mg:report_dismiss:')) {
+				if (cb.message?.message_id) {
+					await telegram.deleteMessage(msgChat.id, cb.message.message_id, token).catch(() => {});
+				}
+				await telegram.answerCallbackQuery(
+					cb.id,
+					groupLang === 'en' ? '✅ Report dismissed.' : '✅ گزارش بررسی و بسته شد.',
+					false,
+					token,
+				);
+			} else if (data.startsWith('mg:unlock:')) {
+				const rawTarget = data.slice('mg:unlock:'.length);
+				const resolvedLock = resolveNaturalLockKey(rawTarget);
+				if (resolvedLock?.kind === 'emergency') {
+					settings.emergencyLock = false;
+					if (full.quiet_hours) full.quiet_hours.emergencyLock = false;
+				} else if (resolvedLock?.kind === 'lock') {
+					setContentLockFlag(settings, resolvedLock.key, false);
+				}
+				savePersistentStore();
+				await telegram.answerCallbackQuery(
+					cb.id,
+					groupLang === 'en' ? `🔓 Unlocked "${rawTarget}".` : `🔓 قفل «${rawTarget}» باز شد.`,
+					false,
+					token,
+				);
+			} else if (data.startsWith('mg:unvip:')) {
+				const targetId = String(data.split(':')[2] || '');
+				if (targetId && full.mandatory_membership) {
+					full.mandatory_membership.exemptions = (
+						full.mandatory_membership.exemptions || []
+					).filter((x: string) => String(x) !== targetId);
+					syncAddCounterAndMandatory(settings, 'mandatory_membership');
+					savePersistentStore();
+				}
+				await telegram.answerCallbackQuery(
+					cb.id,
+					groupLang === 'en' ? '❌ VIP exemption removed.' : '❌ معافیت VIP کاربر لغو شد.',
+					false,
+					token,
+				);
 			} else {
 				await telegram.answerCallbackQuery(
 					cb.id,
@@ -3235,8 +5229,25 @@ export async function processTelegramUpdate(
 		}
 
 		// 4. Handle Incoming Messages (including edited_message so edited spam/links are also caught!)
+		const isEditedMessage = Boolean(!update.message && update.edited_message);
 		const msg = update.message || update.edited_message;
 		if (!msg?.chat) return;
+
+		// 4a. Handle Supergroup Migration (atomic chat_id migration — zero data loss!)
+		if (msg.migrate_to_chat_id) {
+			const newSupergroupId = Number(msg.migrate_to_chat_id);
+			if (newSupergroupId && newSupergroupId !== msg.chat.id) {
+				migrateGroupChatId(msg.chat.id, newSupergroupId);
+			}
+			return;
+		}
+		if (msg.migrate_from_chat_id) {
+			const oldGroupId = Number(msg.migrate_from_chat_id);
+			if (oldGroupId && oldGroupId !== msg.chat.id) {
+				migrateGroupChatId(oldGroupId, msg.chat.id);
+			}
+			return;
+		}
 
 		const chatId = msg.chat.id;
 		const chatType = msg.chat.type;
@@ -3304,57 +5315,16 @@ export async function processTelegramUpdate(
 			return;
 		}
 
-		// A. Private Chat Messages (Master Bot /start & Child Bot /start)
+		// A. Private Chat Messages (Full Master Bot & Child Bot PV Engine)
 		if (chatType === 'private') {
-			if (fromUser?.id && !fromUser.is_bot) {
-				const uidKey = String(fromUser.id);
-				const prevMeta = ownerUsersMeta[uidKey];
-				ownerUsersMeta[uidKey] = {
-					...prevMeta,
-					telegram_id: fromUser.id,
-					username: fromUser.username || prevMeta?.username || '',
-					first_name: fromUser.first_name || prevMeta?.first_name || 'کاربر',
-					last_name: fromUser.last_name || prevMeta?.last_name || '',
-					language_code: fromUser.language_code || prevMeta?.language_code || 'fa',
-					created_at: prevMeta?.created_at || new Date().toISOString(),
-				};
-				savePersistentStore();
-			}
-			if (text.startsWith('/start')) {
-				const lang = resolveBotLang(fromUser?.language_code);
-				if (childBotMeta && token !== BOT_TOKEN) {
-					const childStart = buildChildBotStartMessage({
-						lang,
-						userFirstName: fromUser?.first_name || 'کاربر',
-						groupTitle: childBotMeta.bound_group_title || childBotMeta.bot_name,
-						groupLink: childBotMeta.bound_group_link || 'https://t.me/MiniGuardBot',
-						miniAppUrl: MINI_APP_URL,
-					});
-					const customChildText = ownerSystemSettings.child_start_text
-						? formatGroupTemplate(String(ownerSystemSettings.child_start_text), {
-								user: fromUser?.first_name || 'کاربر',
-								group: childBotMeta.bound_group_title || childBotMeta.bot_name,
-							})
-						: childStart.text;
-					await telegram.sendMessage(
-						chatId,
-						customChildText,
-						{ reply_markup: childStart.reply_markup },
-						token,
-					);
-				} else {
-					const startMsg = buildMasterBotStartMessage(lang, MINI_APP_URL);
-					const customMasterText = ownerSystemSettings.master_start_text
-						? String(ownerSystemSettings.master_start_text)
-						: startMsg.text;
-					await telegram.sendMessage(
-						chatId,
-						customMasterText,
-						{ reply_markup: startMsg.reply_markup },
-						token,
-					);
-				}
-			}
+			await handlePrivateChatMessage({
+				msg,
+				text,
+				fromUser,
+				token,
+				childBotMeta,
+				isEditedMessage,
+			});
 			return;
 		}
 
@@ -3367,20 +5337,87 @@ export async function processTelegramUpdate(
 			const generalCfg = full.general || {};
 			const crCfg = full.content_restrictions || {};
 			const groupLang = generalCfg.language || settings.language || fromUser?.language_code || 'fa';
+			const resolvedLang = resolveBotLang(groupLang);
 			const pack = getBackendMinimalPack(groupLang);
 
-			// Populate admin cache if empty
-			if (settings.adminUserIds.length === 0) {
-				const admins = await telegram.getChatAdministrators(chatId, token);
-				if (admins.ok && Array.isArray(admins.result)) {
-					settings.adminUserIds = admins.result.map((a) => a.user.id);
-				}
-			}
-			const isAdmin = fromUser ? settings.adminUserIds.includes(fromUser.id) : false;
-
-			// If master bot switch is turned off in General Settings, skip moderation
-			if (generalCfg.botEnabled === false) {
+			// Edge Case 1: Linked Channel Automatic Forward (Discussion Group) -> NEVER delete or warn!
+			if (msg.is_automatic_forward === true || fromUser?.id === 777000) {
 				return;
+			}
+
+			// Populate / refresh admin cache cleanly
+			await refreshGroupAdmins(chatId, settings, token, false);
+
+			// Edge Case 2: Anonymous Group Admin (Remain Anonymous: sender_chat.id === chat.id)
+			const isAnonymousGroupAdmin = Boolean(
+				msg.sender_chat && Number(msg.sender_chat.id) === Number(chatId),
+			);
+			const isAdmin =
+				isAnonymousGroupAdmin ||
+				isUserGroupOwnerOrAdmin(chatId, fromUser?.id, settings, childBotMeta);
+
+			// Edge Case 3: Anti-Anonymous-Channel Posting (user posting via an unrelated channel identity)
+			if (
+				!isAdmin &&
+				!isEditedMessage &&
+				msg.sender_chat &&
+				msg.sender_chat.type === 'channel' &&
+				Number(msg.sender_chat.id) !== Number(chatId) &&
+				generalCfg.antiAnonChannel !== false
+			) {
+				await telegram.deleteMessage(chatId, msg.message_id, token).catch(() => {});
+				analytics.spamBlocked += 1;
+				todayStat.spam_blocked += 1;
+				recordGroupAuditLog(
+					settings,
+					`حذف پیام ارسال‌شده با هویت کانال ناشناس (${msg.sender_chat.title || msg.sender_chat.id})`,
+					{ sender_chat_id: msg.sender_chat.id },
+					0,
+				);
+				savePersistentStore();
+				return;
+			}
+
+			// Edge Case 4: Master Switch Off (botEnabled === false) — STILL allow admins/owners to invoke /panel, تنظیمات, /reload so they can turn the bot back ON!
+			if (generalCfg.botEnabled === false) {
+				if (!isEditedMessage && isAdmin) {
+					const rawOffText = text.trim();
+					const offCmd = parseGroupCommand({
+						text: rawOffText,
+						senderIsAdmin: true,
+						lang: resolvedLang,
+					});
+					if (offCmd.matched && offCmd.commandId === 'panel') {
+						if (generalCfg.autoDeleteAdminCommands !== false) {
+							await telegram.deleteMessage(chatId, msg.message_id, token).catch(() => {});
+						}
+						const snap = buildPanelSnapshot(settings, false, childBotMeta);
+						const view = buildInteractivePanelView(snap, 'main');
+						await telegram.sendMessage(
+							chatId,
+							view.text,
+							{ reply_markup: view.reply_markup },
+							token,
+						);
+					} else if (offCmd.matched && offCmd.commandId === 'reload') {
+						await refreshGroupAdmins(chatId, settings, token, true);
+						await sendAutoDeletingNotice(chatId, offCmd.responsePreviewFa, settings, token, 12);
+					}
+				}
+				return;
+			}
+
+			// Edge Case 5: Active Interactive Panel Text Prompt (e.g. Admin editing custom text / adding channel in chat)
+			if (!isEditedMessage && isAdmin && fromUser?.id && text.trim()) {
+				const consumedPrompt = await handlePendingPromptInput({
+					chatId,
+					userId: fromUser.id,
+					text,
+					token,
+					childBotMeta,
+					inPrivateChat: false,
+				});
+				if (consumedPrompt) return;
 			}
 
 			// 1. Handle Member Joins (new_chat_members): Bot Blocking, Invite Counting, Service Deletion & Welcome Message
@@ -3402,10 +5439,13 @@ export async function processTelegramUpdate(
 					crCfg.removeBotInviters ?? crCfg.blockBotInvites,
 					currentHHMM,
 				).active;
+				const selfBotId = childBotMeta?.bot_id;
 
 				const addedMembersList: any[] = [];
 				for (const newMember of msg.new_chat_members) {
 					if (newMember.is_bot) {
+						// Never ban/count the guard bot itself!
+						if (selfBotId && newMember.id === selfBotId) continue;
 						// Kick unauthorized bots added by non-admins
 						if (!isAdmin && blockBotsActive) {
 							await telegram.banChatMember(chatId, newMember.id, { revoke_messages: true }, token);
@@ -3536,8 +5576,11 @@ export async function processTelegramUpdate(
 
 			const trimmedText = text.trim();
 
-			// Handle Public /rules or قوانین Command
-			if (/^([/!]rules)\b/i.test(trimmedText) || /^(قوانین|اصول)(\s|$)/.test(trimmedText)) {
+			// Handle Public /rules or قوانین Command (skip on message edit)
+			if (
+				!isEditedMessage &&
+				(/^([/!]rules)\b/i.test(trimmedText) || /^(قوانین|اصول)(\s|$)/.test(trimmedText))
+			) {
 				const rawRules = resolveCustomTemplate(full.custom_texts?.rulesText, pack.rulesText);
 				const formattedRules = formatGroupTemplate(rawRules, {
 					user: fromUser?.first_name || 'کاربر',
@@ -3549,6 +5592,7 @@ export async function processTelegramUpdate(
 
 			// Handle Public /report Command for Regular Members (if enabled in General Settings)
 			if (
+				!isEditedMessage &&
 				generalCfg.publicReportCommand !== false &&
 				(/^([/!]report)\b/i.test(trimmedText) || /^(گزارش|راپور)(\s|$)/.test(trimmedText)) &&
 				msg.reply_to_message?.from
@@ -3583,11 +5627,11 @@ export async function processTelegramUpdate(
 				return;
 			}
 
-			// Handle Bot Commands (/ban, /mute, /purge, بن, سکوت, پاکسازی, پنل)
+			// Handle Bot Commands (/ban, /mute, /purge, بن, سکوت, پاکسازی, پنل, تنظیمات, ...) — NEVER execute commands on edited_message!
 			const isSlashOrBang = trimmedText.startsWith('/') || trimmedText.startsWith('!');
 			const allowNatural = generalCfg.enablePersianNaturalCommands !== false;
 			const parsedCmd =
-				isSlashOrBang || allowNatural
+				!isEditedMessage && (isSlashOrBang || allowNatural)
 					? parseGroupCommand({
 							text,
 							repliedUserName: msg.reply_to_message?.from
@@ -3595,7 +5639,7 @@ export async function processTelegramUpdate(
 								: undefined,
 							repliedUserId: msg.reply_to_message?.from?.id,
 							senderIsAdmin: isAdmin,
-							lang: resolveBotLang(groupLang),
+							lang: resolvedLang,
 						})
 					: { matched: false, responsePreviewFa: '' };
 
@@ -3611,7 +5655,9 @@ export async function processTelegramUpdate(
 				) {
 					const acState = getOrCreateAddCounterState(settings, acCfg.resetPeriodDays);
 					if (parsedCmd.commandId === 'myadds') {
-						const subject = msg.reply_to_message?.from || fromUser;
+						// Only admins can inspect another user's adds via reply; regular members always see their own
+						const subject =
+							isAdmin && msg.reply_to_message?.from ? msg.reply_to_message.from : fromUser;
 						if (subject) {
 							const subjectName =
 								`${subject.first_name || ''} ${subject.last_name || ''}`.trim() ||
@@ -3678,24 +5724,93 @@ export async function processTelegramUpdate(
 				}
 			}
 
-			if (parsedCmd.matched && isAdmin) {
+			// Public /info or /id Command (members see their own card; admins can inspect replied user)
+			if (parsedCmd.matched && parsedCmd.commandId === 'info') {
+				const subject =
+					isAdmin && msg.reply_to_message?.from ? msg.reply_to_message.from : fromUser;
+				if (subject) {
+					const sName = escapeHtml(
+						`${subject.first_name || ''} ${subject.last_name || ''}`.trim() || 'کاربر',
+					);
+					const sWarns = analytics.topUsers[String(subject.id)]?.warns || 0;
+					const sWarnMax = Math.max(1, Number(generalCfg.warningThreshold || 3));
+					const sAdds = getUserAddCount(settings, subject.id);
+					const sIsAdm = isUserGroupOwnerOrAdmin(chatId, subject.id, settings, childBotMeta);
+					const roleLabel =
+						settings.creatorUserId === subject.id
+							? resolvedLang === 'en'
+								? '👑 Owner'
+								: '👑 مالک گروه'
+							: sIsAdm
+								? resolvedLang === 'en'
+									? '🛡️ Admin'
+									: '🛡️ ادمین'
+								: resolvedLang === 'en'
+									? '👤 Member'
+									: '👤 عضو عادی';
+					const infoTxt =
+						resolvedLang === 'ps'
+							? `👤 <b>د کاروونکي پېژندکارت</b>\n• نوم: <b>${sName}</b>\n• آیډي: <code>${subject.id}</code>\n• رول: ${roleLabel}\n• خبرداري: <code>${sWarns}/${sWarnMax}</code> | اډونه: <code>${sAdds}</code>`
+							: resolvedLang === 'en'
+								? `👤 <b>Member Info</b>\n• Name: <b>${sName}</b>\n• ID: <code>${subject.id}</code>\n• Role: ${roleLabel}\n• Warnings: <code>${sWarns}/${sWarnMax}</code> | Adds: <code>${sAdds}</code>`
+								: `👤 <b>شناسنامه کاربر در گروه</b>\n• نام: <b>${sName}</b>\n• آیدی عددی: <code>${subject.id}</code>\n• نقش: ${roleLabel}\n• اخطارها: <code>${sWarns}/${sWarnMax}</code> | دعوت‌ها: <code>${sAdds}</code>`;
+					await sendAutoDeletingNotice(chatId, infoTxt, settings, token, 30);
+					return;
+				}
+			}
+
+			// Edge Case: Regular non-admin sends `تنظیمات` / `پنل` / `/panel` / `/settings` -> strict RBAC denial!
+			if (parsedCmd.matched && !isAdmin && parsedCmd.commandId === 'panel') {
+				// Double-check with throttled admin refresh in case user was just promoted!
+				const promotedNow = await checkIsAdminWithFallbackRefresh(
+					chatId,
+					fromUser?.id,
+					settings,
+					token,
+					childBotMeta,
+				);
+				if (!promotedNow) {
+					const denyKey = `pdeny:${chatId}:${fromUser?.id || 0}`;
+					const nowDeny = Date.now();
+					if (nowDeny - (forcedNoticeCooldown.get(denyKey) || 0) > 8000) {
+						forcedNoticeCooldown.set(denyKey, nowDeny);
+						const denyTxt =
+							resolvedLang === 'ps'
+								? '⛔ یوازې د ګروپ مالک او اډمینان اجازه لري چې د تنظیماتو شیشه‌يي پینل خلاص کړي.'
+								: resolvedLang === 'en'
+									? '⛔ Only the group owner and admins can open the settings panel.'
+									: '⛔ فقط مالک و ادمین‌های گروه مجاز به باز کردن پنل تنظیمات شیشه‌ای هستند.';
+						await sendAutoDeletingNotice(chatId, denyTxt, settings, token, 8);
+					}
+					return;
+				}
+			}
+
+			const effectiveIsAdmin =
+				isAdmin || isUserGroupOwnerOrAdmin(chatId, fromUser?.id, settings, childBotMeta);
+
+			if (parsedCmd.matched && effectiveIsAdmin) {
 				// Delete command invocation message to keep chat clean (if enabled in General Settings)
 				if (generalCfg.autoDeleteAdminCommands !== false) {
-					await telegram.deleteMessage(chatId, msg.message_id, token);
+					await telegram.deleteMessage(chatId, msg.message_id, token).catch(() => {});
 				}
 				const showInlineBtns = generalCfg.inlineActionButtons !== false;
 
+				const isTargetProtectedAdmin = (targetId: number): boolean => {
+					if (childBotMeta?.bot_id && targetId === childBotMeta.bot_id) return true;
+					return isUserGroupOwnerOrAdmin(chatId, targetId, settings, childBotMeta);
+				};
+
+				const antiCoupNotice = () =>
+					resolvedLang === 'ps'
+						? '⛔ <b>عملیات ودرول شول!</b> تاسو نشئ کولای د ګروپ مالک یا بل اډمین بند یا بې‌غږه کړئ.'
+						: resolvedLang === 'en'
+							? '⛔ <b>Action blocked!</b> Cannot ban, kick, mute, or warn a group admin, owner, or the bot itself.'
+							: '⛔ <b>عملیات متوقف شد!</b> امکان مسدودسازی، اخراج، سکوت یا اخطار به مالک گروه، سایر ادمین‌ها یا خود ربات وجود ندارد.';
+
 				if (parsedCmd.commandId === 'panel') {
-					const resolvedLang = resolveBotLang(groupLang);
-					const panelMsg = buildInChatControlPanelMessage({
-						lang: resolvedLang,
-						groupId: settings.groupId,
-						groupTitle: settings.chatTitle,
-						emergencyLock: settings.emergencyLock,
-						floodLimit: settings.floodLimit,
-						quietHoursActive: settings.quietHoursActive,
-						miniAppUrl: MINI_APP_URL,
-					});
+					const snap = buildPanelSnapshot(settings, false, childBotMeta);
+					const panelMsg = buildInteractivePanelView(snap, 'main');
 					await telegram.sendMessage(
 						chatId,
 						panelMsg.text,
@@ -3705,19 +5820,42 @@ export async function processTelegramUpdate(
 					return;
 				}
 
+				if (parsedCmd.commandId === 'reload') {
+					await refreshGroupAdmins(chatId, settings, token, true);
+					const reloadMsg =
+						resolvedLang === 'ps'
+							? `🔄 د ګروپ اډمینان تازه شول (${settings.adminUserIds.length} اډمینان).`
+							: resolvedLang === 'en'
+								? `🔄 Administrators synced (${settings.adminUserIds.length} admins cached).`
+								: `🔄 لیست ادمین‌های گروه با تلگرام همگام‌سازی شد (${settings.adminUserIds.length} ادمین).`;
+					await sendAutoDeletingNotice(chatId, reloadMsg, settings, token, 15);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'help') {
+					const groupHelp =
+						resolvedLang === 'ps'
+							? '📖 <b>د اډمین کمانډونه:</b>\n• <code>تنظیمات</code> / <code>پینل</code> — شیشه‌يي مدیریت پینل\n• ریپلای: <code>شړل</code>، <code>بې‌غږه ۲ ساعته</code>، <code>خبرداری</code>، <code>حذف</code>، <code>پاکسازی ۵۰</code>، <code>قلف لینک</code>، <code>اډونه ټاکل ۵</code>، <code>اډونه صفرول</code>'
+							: resolvedLang === 'en'
+								? '📖 <b>Admin Commands:</b>\n• <code>/panel</code> or <code>/settings</code> — Full interactive glass settings panel\n• Reply: <code>/ban</code>, <code>/kick</code>, <code>/mute 2h</code>, <code>/unmute</code>, <code>/warn</code>, <code>/unwarn</code>, <code>/del</code>, <code>/purge 50</code>, <code>/pin</code>, <code>/lock links</code>, <code>/unlock links</code>, <code>/vip</code>, <code>/setadds 5</code>, <code>/resetadds</code>, <code>/reload</code>'
+								: '📖 <b>راهنمای دستورات ادمین‌ها:</b>\n• <code>تنظیمات</code> یا <code>پنل</code> — باز کردن پنل شیشه‌ای کامل تنظیمات\n• با ریپلای: <code>بن</code>، <code>کیک</code>، <code>سکوت ۲ ساعت</code>، <code>لغو سکوت</code>، <code>اخطار</code>، <code>حذف اخطار</code>، <code>حذف</code>، <code>سنجاق</code>، <code>معاف</code>، <code>تنظیم اد ۵</code>، <code>ریست اد</code>\n• عمومی و گروهی: <code>پاکسازی ۵۰</code>، <code>قفل لینک</code>، <code>باز کردن لینک</code>، <code>آمار اد</code>، <code>برترین ادها</code>، <code>بروزرسانی ادمین</code>';
+					await sendAutoDeletingNotice(chatId, groupHelp, settings, token, 35);
+					return;
+				}
+
 				if (parsedCmd.commandId === 'ban' && msg.reply_to_message?.from) {
-					await telegram.banChatMember(
-						chatId,
-						msg.reply_to_message.from.id,
-						{ revoke_messages: true },
-						token,
-					);
+					const targetUser = msg.reply_to_message.from;
+					if (isTargetProtectedAdmin(targetUser.id)) {
+						await sendAutoDeletingNotice(chatId, antiCoupNotice(), settings, token, 12);
+						return;
+					}
+					await telegram.banChatMember(chatId, targetUser.id, { revoke_messages: true }, token);
 					analytics.bannedUsers += 1;
 					todayStat.banned_users += 1;
 					recordGroupAuditLog(
 						settings,
-						`اخراج دائمی کاربر ${msg.reply_to_message.from.first_name || msg.reply_to_message.from.id}`,
-						{ target_user_id: msg.reply_to_message.from.id },
+						`اخراج دائمی کاربر ${targetUser.first_name || targetUser.id}`,
+						{ target_user_id: targetUser.id },
 						fromUser?.id,
 					);
 					savePersistentStore();
@@ -3734,11 +5872,35 @@ export async function processTelegramUpdate(
 					return;
 				}
 
+				if (parsedCmd.commandId === 'kick' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (isTargetProtectedAdmin(targetUser.id)) {
+						await sendAutoDeletingNotice(chatId, antiCoupNotice(), settings, token, 12);
+						return;
+					}
+					await telegram.banChatMember(chatId, targetUser.id, { revoke_messages: false }, token);
+					await telegram.unbanChatMember(chatId, targetUser.id, token);
+					recordGroupAuditLog(
+						settings,
+						`اخراج موقت (کیک) کاربر ${targetUser.first_name || targetUser.id}`,
+						{ target_user_id: targetUser.id },
+						fromUser?.id,
+					);
+					savePersistentStore();
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 15);
+					return;
+				}
+
 				if (parsedCmd.commandId === 'mute' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (isTargetProtectedAdmin(targetUser.id)) {
+						await sendAutoDeletingNotice(chatId, antiCoupNotice(), settings, token, 12);
+						return;
+					}
 					const untilDate = Math.floor(Date.now() / 1000) + (parsedCmd.durationSeconds || 7200);
 					await telegram.restrictChatMember(
 						chatId,
-						msg.reply_to_message.from.id,
+						targetUser.id,
 						{ can_send_messages: false },
 						untilDate,
 						token,
@@ -3747,8 +5909,8 @@ export async function processTelegramUpdate(
 					todayStat.muted_users += 1;
 					recordGroupAuditLog(
 						settings,
-						`سکوت کاربر ${msg.reply_to_message.from.first_name || msg.reply_to_message.from.id}`,
-						{ target_user_id: msg.reply_to_message.from.id, duration: parsedCmd.durationSeconds },
+						`سکوت کاربر ${targetUser.first_name || targetUser.id}`,
+						{ target_user_id: targetUser.id, duration: parsedCmd.durationSeconds },
 						fromUser?.id,
 					);
 					savePersistentStore();
@@ -3762,6 +5924,43 @@ export async function processTelegramUpdate(
 							? { inline_keyboard: parsedCmd.inlineButtons }
 							: undefined,
 					);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'warn' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (isTargetProtectedAdmin(targetUser.id)) {
+						await sendAutoDeletingNotice(chatId, antiCoupNotice(), settings, token, 12);
+						return;
+					}
+					await applyViolationPenaltyAndNotify({
+						chatId,
+						fromUser: targetUser,
+						settings,
+						analytics,
+						todayStat,
+						reasonFa: parsedCmd.reasonText || 'اخطار مستقیم ادمین',
+						reasonEn: parsedCmd.reasonText || 'Admin warning',
+						rulePenalty: 'warn',
+						token,
+					});
+					recordGroupAuditLog(
+						settings,
+						`اخطار به کاربر ${targetUser.first_name || targetUser.id}`,
+						{ target_user_id: targetUser.id, reason: parsedCmd.reasonText },
+						fromUser?.id,
+					);
+					savePersistentStore();
+					return;
+				}
+
+				if (parsedCmd.commandId === 'unwarn' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (analytics.topUsers[String(targetUser.id)]) {
+						analytics.topUsers[String(targetUser.id)].warns = 0;
+					}
+					savePersistentStore();
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 12);
 					return;
 				}
 
@@ -3790,6 +5989,98 @@ export async function processTelegramUpdate(
 					return;
 				}
 
+				if (parsedCmd.commandId === 'pin' && msg.reply_to_message) {
+					await telegram.pinChatMessage(chatId, msg.reply_to_message.message_id, true, token);
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 10);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'unpin') {
+					await telegram.unpinChatMessage(chatId, msg.reply_to_message?.message_id, token);
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 10);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'lock' && parsedCmd.targetLockKey) {
+					const resolved = resolveNaturalLockKey(parsedCmd.targetLockKey);
+					if (resolved?.kind === 'emergency') {
+						settings.emergencyLock = true;
+						if (!full.quiet_hours)
+							full.quiet_hours = defaultFullSettings(settings.groupId).quiet_hours;
+						full.quiet_hours.emergencyLock = true;
+					} else if (resolved?.kind === 'lock') {
+						setContentLockFlag(settings, resolved.key, true);
+					}
+					savePersistentStore();
+					await sendAutoDeletingNotice(
+						chatId,
+						parsedCmd.responsePreviewFa,
+						settings,
+						token,
+						15,
+						showInlineBtns && parsedCmd.inlineButtons
+							? { inline_keyboard: parsedCmd.inlineButtons }
+							: undefined,
+					);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'unlock' && parsedCmd.targetLockKey) {
+					const resolved = resolveNaturalLockKey(parsedCmd.targetLockKey);
+					if (resolved?.kind === 'emergency') {
+						settings.emergencyLock = false;
+						if (full.quiet_hours) full.quiet_hours.emergencyLock = false;
+					} else if (resolved?.kind === 'lock') {
+						setContentLockFlag(settings, resolved.key, false);
+					}
+					savePersistentStore();
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 15);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'vip' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (!full.mandatory_membership) {
+						full.mandatory_membership = defaultFullSettings(settings.groupId).mandatory_membership;
+					}
+					const prevEx: string[] = Array.isArray(full.mandatory_membership.exemptions)
+						? full.mandatory_membership.exemptions
+						: [];
+					const idStr = String(targetUser.id);
+					if (!prevEx.includes(idStr)) {
+						full.mandatory_membership.exemptions = [...prevEx, idStr];
+					}
+					syncAddCounterAndMandatory(settings, 'mandatory_membership');
+					savePersistentStore();
+					await sendAutoDeletingNotice(
+						chatId,
+						parsedCmd.responsePreviewFa,
+						settings,
+						token,
+						15,
+						showInlineBtns && parsedCmd.inlineButtons
+							? { inline_keyboard: parsedCmd.inlineButtons }
+							: undefined,
+					);
+					return;
+				}
+
+				if (parsedCmd.commandId === 'unvip' && msg.reply_to_message?.from) {
+					const targetUser = msg.reply_to_message.from;
+					if (full.mandatory_membership && Array.isArray(full.mandatory_membership.exemptions)) {
+						full.mandatory_membership.exemptions = full.mandatory_membership.exemptions.filter(
+							(x: string) =>
+								String(x) !== String(targetUser.id) &&
+								(!targetUser.username ||
+									String(x).replace(/^@/, '').toLowerCase() !== targetUser.username.toLowerCase()),
+						);
+						syncAddCounterAndMandatory(settings, 'mandatory_membership');
+						savePersistentStore();
+					}
+					await sendAutoDeletingNotice(chatId, parsedCmd.responsePreviewFa, settings, token, 12);
+					return;
+				}
+
 				if (parsedCmd.commandId === 'del' && msg.reply_to_message) {
 					await telegram.deleteMessage(chatId, msg.reply_to_message.message_id, token);
 					return;
@@ -3797,8 +6088,17 @@ export async function processTelegramUpdate(
 
 				if (parsedCmd.commandId === 'purge') {
 					const count = Math.min(parsedCmd.batchCount || 50, 100);
+					const idsToDelete: number[] = [];
 					for (let i = 1; i <= count; i++) {
-						telegram.deleteMessage(chatId, msg.message_id - i, token).catch(() => {});
+						if (msg.message_id - i > 0) idsToDelete.push(msg.message_id - i);
+					}
+					if (idsToDelete.length > 0) {
+						const batchRes = await telegram.deleteMessages(chatId, idsToDelete, token);
+						if (!batchRes.ok) {
+							for (const mid of idsToDelete) {
+								telegram.deleteMessage(chatId, mid, token).catch(() => {});
+							}
+						}
 					}
 					const purgeNotice =
 						resolvedLang === 'ps'
@@ -3941,7 +6241,12 @@ export async function processTelegramUpdate(
 								rank: getUserRankInAddCounter(settings, fromUser.id),
 								total_group_adds: acState.totalGroupAdds,
 							});
-							await sendAutoDeletingNotice(chatId, notice, settings, token, 15);
+							const fAddKey = `fadd:${chatId}:${fromUser.id}`;
+							const nowFAdd = Date.now();
+							if (nowFAdd - (forcedNoticeCooldown.get(fAddKey) || 0) > 8000) {
+								forcedNoticeCooldown.set(fAddKey, nowFAdd);
+								await sendAutoDeletingNotice(chatId, notice, settings, token, 15);
+							}
 							return;
 						}
 					}
@@ -3976,32 +6281,37 @@ export async function processTelegramUpdate(
 						}
 						if (missingChannels.length > 0) {
 							await telegram.deleteMessage(chatId, msg.message_id, token);
-							const rawJoinTpl = resolveCustomTemplate(
-								full.custom_texts?.forceJoinText,
-								pack.forceJoinText,
-							);
-							const notice = formatGroupTemplate(rawJoinTpl, {
-								user: fromUser.first_name || 'کاربر',
-								id: fromUser.id,
-								group: settings.chatTitle,
-								channel_names: missingChannels.join(' , '),
-							});
-							const joinButtons = missingChannels
-								.filter((c) => c.startsWith('@'))
-								.map((c) => [
-									{
-										text: `📢 ${c}`,
-										url: `https://t.me/${c.replace(/^@/, '')}`,
-									},
-								]);
-							await sendAutoDeletingNotice(
-								chatId,
-								notice,
-								settings,
-								token,
-								20,
-								joinButtons.length > 0 ? { inline_keyboard: joinButtons } : undefined,
-							);
+							const fJoinKey = `fjoin:${chatId}:${fromUser.id}`;
+							const nowFJoin = Date.now();
+							if (nowFJoin - (forcedNoticeCooldown.get(fJoinKey) || 0) > 8000) {
+								forcedNoticeCooldown.set(fJoinKey, nowFJoin);
+								const rawJoinTpl = resolveCustomTemplate(
+									full.custom_texts?.forceJoinText,
+									pack.forceJoinText,
+								);
+								const notice = formatGroupTemplate(rawJoinTpl, {
+									user: fromUser.first_name || 'کاربر',
+									id: fromUser.id,
+									group: settings.chatTitle,
+									channel_names: missingChannels.join(' , '),
+								});
+								const joinButtons = missingChannels
+									.filter((c) => c.startsWith('@'))
+									.map((c) => [
+										{
+											text: `📢 ${c}`,
+											url: `https://t.me/${c.replace(/^@/, '')}`,
+										},
+									]);
+								await sendAutoDeletingNotice(
+									chatId,
+									notice,
+									settings,
+									token,
+									20,
+									joinButtons.length > 0 ? { inline_keyboard: joinButtons } : undefined,
+								);
+							}
 							return;
 						}
 					}
@@ -4468,6 +6778,7 @@ export async function startChildBotPolling(
 					allowed_updates: [
 						'message',
 						'edited_message',
+						'channel_post',
 						'callback_query',
 						'my_chat_member',
 						'chat_member',
@@ -4529,6 +6840,7 @@ export async function startLongPolling(token: string = BOT_TOKEN): Promise<void>
 					allowed_updates: [
 						'message',
 						'edited_message',
+						'channel_post',
 						'callback_query',
 						'my_chat_member',
 						'chat_member',

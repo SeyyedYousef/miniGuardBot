@@ -699,11 +699,16 @@ export function parseGroupCommand(params: {
 	// 1. Check `/panel` | `پنل` | `پینل` | `تنظیمات`
 	if (
 		lower === '/panel' ||
+		lower === '!panel' ||
 		lower === '/settings' ||
+		lower === '!settings' ||
 		lower === '/menu' ||
+		lower === '!menu' ||
 		raw === 'پنل' ||
 		raw === 'پینل' ||
-		raw === 'تنظیمات'
+		raw === 'تنظیمات' ||
+		raw === 'تنظیمات گروه' ||
+		raw === 'مدیریت گروه'
 	) {
 		if (!params.senderIsAdmin) {
 			return {
@@ -927,6 +932,55 @@ export function parseGroupCommand(params: {
 		};
 	}
 
+	// 5.5 Check `/kick` | `کیک` | `اخراج موقت` | `شړل موقت`
+	if (
+		lower.startsWith('/kick') ||
+		lower.startsWith('!kick') ||
+		raw === 'کیک' ||
+		raw.startsWith('کیک ') ||
+		raw === 'اخراج' ||
+		raw.startsWith('اخراج ')
+	) {
+		const reason =
+			raw.replace(/^(\/kick|!kick|کیک|اخراج)\s*/i, '').trim() ||
+			pick('اخراج از گروه', 'له ګروپ څخه ایستل', 'Kicked from group');
+		return {
+			matched: true,
+			commandId: 'kick',
+			category: 'punishment',
+			botApiMethod: 'banChatMember + unbanChatMember',
+			reasonText: reason,
+			responsePreviewFa: pick(
+				`👢 کاربر <b>${targetName}</b> [<code>${targetId}</code>] از گروه اخراج شد (امکان عضویت مجدد دارد).\n📝 علت: ${reason}`,
+				`👢 کاروونکی <b>${targetName}</b> [<code>${targetId}</code>] له ګروپ څخه وایستل شو (د بیا یوځای کېدو اجازه لري).\n📝 لامل: ${reason}`,
+				`👢 User <b>${targetName}</b> [<code>${targetId}</code>] was kicked (can rejoin).\n📝 Reason: ${reason}`,
+			),
+		};
+	}
+
+	// 5.8 Check `/unwarn` | `حذف اخطار` | `پاک کردن اخطار` | `خبرداری لرې`
+	if (
+		lower.startsWith('/unwarn') ||
+		lower.startsWith('!unwarn') ||
+		lower.startsWith('/resetwarns') ||
+		raw.startsWith('حذف اخطار') ||
+		raw.startsWith('پاک کردن اخطار') ||
+		raw.startsWith('لغو اخطار') ||
+		raw.startsWith('خبرداری لرې')
+	) {
+		return {
+			matched: true,
+			commandId: 'unwarn',
+			category: 'punishment',
+			botApiMethod: 'Internal Warn Ledger',
+			responsePreviewFa: pick(
+				`💚 اخطارهای کاربر <b>${targetName}</b> [<code>${targetId}</code>] بخشیده و پاک شد.`,
+				`💚 د کاروونکي <b>${targetName}</b> [<code>${targetId}</code>] خبرداري وبښل او پاک شول.`,
+				`💚 Warnings for <b>${targetName}</b> [<code>${targetId}</code>] were cleared.`,
+			),
+		};
+	}
+
 	// 6. Check `/warn` | `اخطار` | `هشدار` | `خبرداری`
 	if (
 		lower.startsWith('/warn') ||
@@ -1010,6 +1064,73 @@ export function parseGroupCommand(params: {
 		};
 	}
 
+	// 8.5 Check `/unpin` | `حذف سنجاق` | `برداشتن سنجاق` and `/pin` | `سنجاق` | `پین`
+	if (
+		lower === '/unpin' ||
+		lower === '!unpin' ||
+		raw === 'حذف سنجاق' ||
+		raw === 'برداشتن سنجاق' ||
+		raw === 'لغو سنجاق'
+	) {
+		return {
+			matched: true,
+			commandId: 'unpin',
+			category: 'cleanup',
+			botApiMethod: 'unpinChatMessage',
+			responsePreviewFa: pick(
+				'📌 سنجاق پیام برداشته شد.',
+				'📌 د پیغام پین لرې شو.',
+				'📌 Message unpinned.',
+			),
+		};
+	}
+
+	if (
+		lower === '/pin' ||
+		lower === '!pin' ||
+		lower.startsWith('/pin ') ||
+		raw === 'سنجاق' ||
+		raw === 'پین'
+	) {
+		return {
+			matched: true,
+			commandId: 'pin',
+			category: 'cleanup',
+			botApiMethod: 'pinChatMessage',
+			responsePreviewFa: pick(
+				'📌 پیام موردنظر در بالای گروه سنجاق شد.',
+				'📌 ټاکل شوی پیغام د ګروپ په سر کې پین شو.',
+				'📌 Message pinned to the top of the group.',
+			),
+		};
+	}
+
+	// 8.8 Check `/unlock` | `باز کردن ...` | `انلاک ...` | `قلف خلاص ...`
+	if (
+		lower.startsWith('/unlock') ||
+		lower.startsWith('!unlock') ||
+		raw.startsWith('باز کردن ') ||
+		raw.startsWith('بازکردن ') ||
+		raw.startsWith('انلاک ') ||
+		raw.startsWith('قلف خلاص ')
+	) {
+		const target =
+			raw.replace(/^(\/unlock|!unlock|باز کردن|بازکردن|انلاک|قلف خلاص)\s*/i, '').trim() ||
+			pick('گروه', 'ګروپ', 'group');
+		return {
+			matched: true,
+			commandId: 'unlock',
+			category: 'locks',
+			botApiMethod: 'setChatPermissions',
+			targetLockKey: target,
+			responsePreviewFa: pick(
+				`🔓 قفل <b>«${target}»</b> باز شد.`,
+				`🔓 د <b>«${target}»</b> قلف خلاص شو.`,
+				`🔓 Lock <b>"${target}"</b> disabled.`,
+			),
+		};
+	}
+
 	// 9. Check `/lock` | `قفل ...` | `قلف ...`
 	if (lower.startsWith('/lock') || raw.startsWith('قفل ') || raw.startsWith('قلف ')) {
 		const target = raw.replace(/^(\/lock|قفل|قلف)\s*/i, '').trim() || pick('گروه', 'ګروپ', 'group');
@@ -1036,6 +1157,28 @@ export function parseGroupCommand(params: {
 					},
 				],
 			],
+		};
+	}
+
+	// 9.8 Check `/unvip` | `حذف ویژه` | `حذف معاف`
+	if (
+		lower.startsWith('/unvip') ||
+		lower.startsWith('!unvip') ||
+		lower.startsWith('/unwhitelist') ||
+		raw === 'حذف معاف' ||
+		raw === 'حذف ویژه' ||
+		raw === 'لغو ویژه'
+	) {
+		return {
+			matched: true,
+			commandId: 'unvip',
+			category: 'users',
+			botApiMethod: 'Internal Whitelist DB',
+			responsePreviewFa: pick(
+				`❌ معافیت VIP کاربر <b>${targetName}</b> [<code>${targetId}</code>] لغو شد.`,
+				`❌ د کاروونکي <b>${targetName}</b> [<code>${targetId}</code>] د VIP معافیت لرې شو.`,
+				`❌ VIP exemption removed for <b>${targetName}</b> [<code>${targetId}</code>].`,
+			),
 		};
 	}
 
@@ -1232,6 +1375,51 @@ export function parseGroupCommand(params: {
 				`👤 <b>شناسنامه امنیتی کاربر در گروه:</b>\n• نام: <b>${targetName}</b>\n• آیدی عددی: <code>${targetId}</code>\n• وضعیت کپچا: ✅ تاییدشده با بیومتریک\n• اخطارها: <code>0 / 3</code> | دعوت‌ها: <code>4 نفر</code>`,
 				`👤 <b>په ګروپ کې د کاروونکي امنیتي پېژندکارت:</b>\n• نوم: <b>${targetName}</b>\n• عددي آیډي: <code>${targetId}</code>\n• د کپچا حالت: ✅ په بایومتریک تایید شوی\n• خبرداري: <code>0 / 3</code> | بلنې: <code>4 تنه</code>`,
 				`👤 <b>Member Security Card:</b>\n• Name: <b>${targetName}</b>\n• Numeric ID: <code>${targetId}</code>\n• Captcha: ✅ Verified\n• Warnings: <code>0 / 3</code> | Invites: <code>4</code>`,
+			),
+		};
+	}
+
+	// 12.5 Check `/reload` | `بروزرسانی ادمین` | `همگام سازی ادمین` | `اډمینان تازه کول`
+	if (
+		lower === '/reload' ||
+		lower === '!reload' ||
+		lower === '/admins' ||
+		raw === 'بروزرسانی ادمین' ||
+		raw === 'بروزرسانی ادمین‌ها' ||
+		raw === 'همگام سازی ادمین' ||
+		raw === 'اډمینان تازه کول' ||
+		raw === 'د بوټ حالت'
+	) {
+		return {
+			matched: true,
+			commandId: 'reload',
+			category: 'panel',
+			botApiMethod: 'getChatAdministrators',
+			responsePreviewFa: pick(
+				'🔄 لیست ادمین‌های گروه با تلگرام همگام‌سازی شد.',
+				'🔄 د ګروپ د اډمینانو لېست له ټیلیګرام سره همغږی شو.',
+				'🔄 Group administrators list synced with Telegram.',
+			),
+		};
+	}
+
+	// 12.8 Check `/help` | `راهنما` | `کمک` | `مرسته`
+	if (
+		lower === '/help' ||
+		lower === '!help' ||
+		raw === 'راهنما' ||
+		raw === 'کمک' ||
+		raw === 'مرسته'
+	) {
+		return {
+			matched: true,
+			commandId: 'help',
+			category: 'panel',
+			botApiMethod: 'sendMessage',
+			responsePreviewFa: pick(
+				'📖 راهنمای دستورات مدیریت MiniGuardBot',
+				'📖 د MiniGuardBot د مدیریت کمانډونو لارښود',
+				'📖 MiniGuardBot Management Commands Guide',
 			),
 		};
 	}
