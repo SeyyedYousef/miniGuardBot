@@ -284,6 +284,7 @@ describe('MiniGuard Edge Cases, Private Chat (PV) & Full Interactive Glass Panel
 				'locks:2',
 				'locks:3',
 				'addc',
+				'addc_adv',
 				'ac_top',
 				'ac_rst',
 				'mand',

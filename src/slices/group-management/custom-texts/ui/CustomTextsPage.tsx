@@ -32,13 +32,41 @@ interface CustomTextsConfig {
 
 type TextFieldKey = keyof Omit<CustomTextsConfig, 'inlineButtons'>;
 
-function formatCustomTextPreview(template: string, groupTitle: string): string {
-	const raw = String(template || '');
-	return raw
+const CORE_PLACEHOLDERS = [
+	'{user}',
+	'{group}',
+	'{added}',
+	'{remain}',
+	'{target}',
+	'{percent}',
+	'{progress_bar}',
+	'{reason}',
+];
+
+const EXTRA_PLACEHOLDERS = [
+	'{just_added}',
+	'{added_users}',
+	'{rank}',
+	'{total_group_adds}',
+	'{lifetime_added}',
+	'{remainadd}',
+	'{number}',
+	'{mention}',
+	'{username}',
+	'{id}',
+	'{date}',
+	'{time}',
+	'{count}',
+	'{threshold}',
+	'{channel_names}',
+];
+
+function formatCustomTextPreview(template: string): string {
+	return String(template || '')
 		.replace(/\{user\}|\{name\}|\{mention\}/gi, 'علی رضایی')
 		.replace(/\{username\}/gi, '@ali_rezaei')
 		.replace(/\{id\}/gi, '5076130392')
-		.replace(/\{group\}/gi, groupTitle || 'گروه نمونه')
+		.replace(/\{group\}/gi, 'گروه نمونه')
 		.replace(/\{time\}/gi, '14:30')
 		.replace(/\{date\}/gi, '1405/08/23')
 		.replace(/\{added\}/gi, '3')
@@ -46,7 +74,7 @@ function formatCustomTextPreview(template: string, groupTitle: string): string {
 		.replace(/\{remain\}|\{remainadd\}/gi, '2')
 		.replace(/\{target\}|\{number\}/gi, '5')
 		.replace(/\{just_added\}/gi, '1')
-		.replace(/\{added_users\}/gi, 'سارا احمدی')
+		.replace(/\{added_users\}/gi, 'سارا')
 		.replace(/\{percent\}/gi, '60')
 		.replace(/\{progress_bar\}/gi, '🟩🟩🟩🟩🟩⬜⬜⬜')
 		.replace(/\{rank\}/gi, '2')
@@ -76,6 +104,11 @@ export const CustomTextsPage: Component = () => {
 	const [isSaving, setIsSaving] = createSignal(false);
 	const [isDirty, setIsDirty] = createSignal(false);
 	const [settingsVersion, setSettingsVersion] = createSignal(1);
+	const [activeField, setActiveField] = createSignal<TextFieldKey>('welcomeText');
+	const [showMoreVars, setShowMoreVars] = createSignal(false);
+	const [previewField, setPreviewField] = createSignal<TextFieldKey | null>(null);
+
+	const fieldRefs: Partial<Record<TextFieldKey, HTMLTextAreaElement>> = {};
 
 	const [cfg, setCfg] = createStore<CustomTextsConfig>({
 		welcomeText: minDefaults().welcomeText,
@@ -106,7 +139,6 @@ export const CustomTextsPage: Component = () => {
 				return saved;
 			};
 
-			// Filter out legacy platform promo button if it was auto-populated in user settings
 			const cleanButtons = (ct.inlineButtons || []).filter(
 				(b) => !b.url?.includes('t.me/MiniGuardBot') && !b.title?.includes('@MiniGuardBot'),
 			);
@@ -143,10 +175,6 @@ export const CustomTextsPage: Component = () => {
 			onCleanup(() => off());
 		} catch {}
 	});
-
-	const [activeField, setActiveField] = createSignal<TextFieldKey>('addCounterText');
-	const groupTitle = () => 'گروه نمونه';
-	const fieldRefs: Partial<Record<TextFieldKey, HTMLTextAreaElement>> = {};
 
 	const update = (key: keyof CustomTextsConfig, val: any) => {
 		setCfg(key, val);
@@ -217,12 +245,18 @@ export const CustomTextsPage: Component = () => {
 		}
 	};
 
+	const togglePreview = (field: TextFieldKey) => {
+		haptic.impact('light');
+		setPreviewField((prev) => (prev === field ? null : field));
+	};
+
 	return (
 		<div class="tg-canvas pb-28 flex flex-col font-sans select-none" dir={isRtl() ? 'rtl' : 'ltr'}>
 			<header class="tg-header px-4 h-13 flex items-center justify-between gap-2">
 				<div class="max-w-md mx-auto w-full flex items-center justify-between gap-2">
 					<div class="flex items-center gap-2 min-w-0">
 						<button
+							type="button"
 							onClick={() => {
 								haptic.impact('light');
 								navigate(`/group/${params.id}`);
@@ -238,6 +272,7 @@ export const CustomTextsPage: Component = () => {
 
 					<Show when={isDirty()}>
 						<button
+							type="button"
 							onClick={handleSave}
 							disabled={isSaving()}
 							class="h-8 px-3.5 rounded-lg bg-[var(--tg-button)] text-white text-[13px] font-semibold"
@@ -249,17 +284,12 @@ export const CustomTextsPage: Component = () => {
 			</header>
 
 			<main class="w-full max-w-md mx-auto flex-1 flex flex-col px-4 pt-5 gap-4">
-				{/* Interactive Variables Reference + Minimal Reset */}
-				<div class="tg-section p-3.5 flex flex-col gap-3">
+				{/* Slim Compact Variables Strip */}
+				<div class="tg-section p-3 flex flex-col gap-2">
 					<div class="flex items-center justify-between gap-2">
-						<div class="flex flex-col">
-							<span class="text-[12.5px] font-bold text-[var(--tg-text)]">
-								{t('customTextsSettings.placeholders')}
-							</span>
-							<span class="text-[11px] text-[var(--tg-hint)]">
-								{t('customTextsSettings.tapToInsert')}
-							</span>
-						</div>
+						<span class="text-[12px] font-semibold text-[var(--tg-hint)]">
+							{t('customTextsSettings.placeholders')}
+						</span>
 						<button
 							type="button"
 							onClick={resetToMinimalDefaults}
@@ -270,166 +300,47 @@ export const CustomTextsPage: Component = () => {
 						</button>
 					</div>
 
-					{/* Add-Counter Variables */}
-					<div class="flex flex-col gap-1.5">
-						<span class="text-[11px] font-bold text-[var(--tg-button)]">
-							{t('customTextsSettings.addCounterVarsGroup')}
-						</span>
-						<div class="flex flex-wrap gap-1.5">
-							<For
-								each={[
-									{ tag: '{added}', title: t('customTextsSettings.phAdded') },
-									{ tag: '{remain}', title: t('customTextsSettings.phRemain') },
-									{ tag: '{target}', title: t('customTextsSettings.phTarget') },
-									{ tag: '{just_added}', title: t('customTextsSettings.phJustAdded') },
-									{ tag: '{added_users}', title: t('customTextsSettings.phAddedUsers') },
-									{ tag: '{percent}', title: t('customTextsSettings.phPercent') },
-									{ tag: '{progress_bar}', title: t('customTextsSettings.phProgressBar') },
-									{ tag: '{rank}', title: t('customTextsSettings.phRank') },
-									{ tag: '{total_group_adds}', title: t('customTextsSettings.phTotalGroupAdds') },
-									{ tag: '{lifetime_added}', title: t('customTextsSettings.phLifetimeAdded') },
-									{ tag: '{remainadd}', title: t('customTextsSettings.phRemainAdd') },
-									{ tag: '{number}', title: t('customTextsSettings.phNumber') },
-								]}
-							>
-								{(item) => (
+					<div class="flex flex-wrap items-center gap-1.5" dir="ltr">
+						<For each={CORE_PLACEHOLDERS}>
+							{(tag) => (
+								<button
+									type="button"
+									onClick={() => insertPlaceholder(tag)}
+									class="bg-[var(--tg-secondary-bg)] hover:opacity-90 active:scale-95 transition-transform px-2 py-0.5 rounded-md border border-[var(--tg-separator)]"
+								>
+									<code class="text-[var(--tg-link)] font-mono text-[11px] font-semibold">
+										{tag}
+									</code>
+								</button>
+							)}
+						</For>
+						<Show when={showMoreVars()}>
+							<For each={EXTRA_PLACEHOLDERS}>
+								{(tag) => (
 									<button
 										type="button"
-										title={item.title}
-										onClick={() => insertPlaceholder(item.tag)}
-										class="inline-flex items-center gap-1 bg-[var(--tg-accent-soft)] hover:opacity-90 active:scale-95 transition-transform px-2 py-1 rounded-lg border border-[var(--tg-button)]/20"
-									>
-										<code class="text-[var(--tg-link)] font-mono text-[11px] font-bold" dir="ltr">
-											{item.tag}
-										</code>
-										<span class="text-[10px] text-[var(--tg-hint)] max-w-[130px] truncate">
-											{item.title.replace(/\s*\([^)]*\)/, '')}
-										</span>
-									</button>
-								)}
-							</For>
-						</div>
-					</div>
-
-					{/* General Variables */}
-					<div class="flex flex-col gap-1.5 pt-1 border-t border-[var(--tg-separator)]">
-						<span class="text-[11px] font-semibold text-[var(--tg-hint)]">
-							{t('customTextsSettings.generalVarsGroup')}
-						</span>
-						<div class="flex flex-wrap gap-1.5" dir="ltr">
-							<For
-								each={[
-									{ tag: '{user}', title: t('customTextsSettings.phUser') },
-									{ tag: '{mention}', title: t('customTextsSettings.phMention') },
-									{ tag: '{username}', title: t('customTextsSettings.phUsername') },
-									{ tag: '{id}', title: t('customTextsSettings.phId') },
-									{ tag: '{group}', title: t('customTextsSettings.phGroup') },
-									{ tag: '{time}', title: t('customTextsSettings.phTime') },
-									{ tag: '{date}', title: t('customTextsSettings.phDate') },
-									{ tag: '{reason}', title: t('customTextsSettings.phReason') },
-									{ tag: '{count}', title: t('customTextsSettings.phCount') },
-									{ tag: '{threshold}', title: t('customTextsSettings.phThreshold') },
-									{ tag: '{channel_names}', title: t('customTextsSettings.phChannelNames') },
-								]}
-							>
-								{(item) => (
-									<button
-										type="button"
-										title={item.title}
-										onClick={() => insertPlaceholder(item.tag)}
+										onClick={() => insertPlaceholder(tag)}
 										class="bg-[var(--tg-secondary-bg)] hover:opacity-90 active:scale-95 transition-transform px-2 py-0.5 rounded-md border border-[var(--tg-separator)]"
 									>
-										<code class="text-[var(--tg-link)] font-mono text-[11px] font-semibold">
-											{item.tag}
-										</code>
+										<code class="text-[var(--tg-hint)] font-mono text-[11px]">{tag}</code>
 									</button>
 								)}
 							</For>
-						</div>
-					</div>
-				</div>
-
-				{/* Add-Counter Custom Texts + Live Telegram Preview */}
-				<div class="tg-section p-4 flex flex-col gap-3.5 border border-[var(--tg-button)]/25">
-					<div class="flex items-center justify-between gap-2">
-						<div class="flex items-center gap-2">
-							<span class="material-symbols-outlined text-[20px] text-[var(--tg-button)]">
-								group_add
-							</span>
-							<span class="text-[14px] font-bold text-[var(--tg-text)]">
-								{t('addCounterSettings.title')}
-							</span>
-						</div>
+						</Show>
 						<button
 							type="button"
-							onClick={() => navigate(`/group/${params.id}/add-counter`)}
-							class="text-[11.5px] font-semibold text-[var(--tg-link)] bg-[var(--tg-accent-soft)] px-2.5 py-1 rounded-lg active:scale-95 transition-transform"
+							onClick={() => {
+								haptic.impact('light');
+								setShowMoreVars((v) => !v);
+							}}
+							class="px-2 py-0.5 rounded-md text-[11px] font-semibold text-[var(--tg-link)] bg-[var(--tg-accent-soft)] active:opacity-75"
 						>
-							{t('addCounterSettings.enableSection')}
+							{showMoreVars() ? '−' : `+${EXTRA_PLACEHOLDERS.length}`}
 						</button>
-					</div>
-
-					<div class="flex flex-col gap-1">
-						<label class="text-[13.5px] font-semibold text-[var(--tg-text)]">
-							{t('customTextsSettings.addCounterText')}
-						</label>
-						<span class="text-[11px] text-[var(--tg-hint)]">
-							{t('customTextsSettings.addCounterTextDesc')}
-						</span>
-						<textarea
-							ref={(el) => {
-								fieldRefs.addCounterText = el;
-							}}
-							onFocus={() => setActiveField('addCounterText')}
-							value={cfg.addCounterText}
-							onInput={(e) => update('addCounterText', e.currentTarget.value)}
-							rows={3}
-							class="w-full bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl p-2.5 focus:outline-none focus:border-[var(--tg-button)] resize-y"
-						/>
-					</div>
-
-					<div class="flex flex-col gap-1">
-						<label class="text-[13.5px] font-semibold text-[var(--tg-text)]">
-							{t('customTextsSettings.addCounterCompleteText')}
-						</label>
-						<span class="text-[11px] text-[var(--tg-hint)]">
-							{t('customTextsSettings.addCounterCompleteTextDesc')}
-						</span>
-						<textarea
-							ref={(el) => {
-								fieldRefs.addCounterCompleteText = el;
-							}}
-							onFocus={() => setActiveField('addCounterCompleteText')}
-							value={cfg.addCounterCompleteText}
-							onInput={(e) => update('addCounterCompleteText', e.currentTarget.value)}
-							rows={2}
-							class="w-full bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl p-2.5 focus:outline-none focus:border-[var(--tg-button)] resize-y"
-						/>
-					</div>
-
-					{/* Live Sample Preview Box */}
-					<div class="bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] rounded-xl p-3 flex flex-col gap-1.5">
-						<div class="flex items-center justify-between text-[11px]">
-							<span class="font-bold text-[var(--tg-text)] flex items-center gap-1">
-								<span class="material-symbols-outlined text-[14px] text-[var(--tg-button)]">
-									visibility
-								</span>
-								{t('customTextsSettings.livePreview')}
-							</span>
-							<span class="text-[var(--tg-hint)]">{t('customTextsSettings.livePreviewSub')}</span>
-						</div>
-						<div class="text-[12.5px] leading-relaxed text-[var(--tg-text)] whitespace-pre-line bg-[var(--tg-section-bg)] rounded-lg px-3 py-2 border border-[var(--tg-separator)]">
-							{formatCustomTextPreview(
-								activeField() === 'addCounterCompleteText'
-									? cfg.addCounterCompleteText
-									: cfg.addCounterText,
-								groupTitle(),
-							)}
-						</div>
 					</div>
 				</div>
 
-				{/* Minimal Localized Group Message Templates */}
+				{/* Unified Minimal Group Message Templates */}
 				<div class="tg-section p-4 flex flex-col gap-3.5">
 					<div class="flex flex-col gap-1">
 						<label class="text-[13.5px] font-semibold text-[var(--tg-text)]">
@@ -511,6 +422,70 @@ export const CustomTextsPage: Component = () => {
 						/>
 					</div>
 
+					{/* Minimal Add-Counter Text */}
+					<div class="flex flex-col gap-1">
+						<div class="flex items-center justify-between gap-2">
+							<label class="text-[13.5px] font-semibold text-[var(--tg-text)]">
+								{t('customTextsSettings.addCounterText')}
+							</label>
+							<button
+								type="button"
+								onClick={() => togglePreview('addCounterText')}
+								class="text-[11px] font-medium text-[var(--tg-link)] flex items-center gap-0.5 active:opacity-70"
+							>
+								<span class="material-symbols-outlined text-[14px]">visibility</span>
+								<span>{t('customTextsSettings.livePreview')}</span>
+							</button>
+						</div>
+						<textarea
+							ref={(el) => {
+								fieldRefs.addCounterText = el;
+							}}
+							onFocus={() => setActiveField('addCounterText')}
+							value={cfg.addCounterText}
+							onInput={(e) => update('addCounterText', e.currentTarget.value)}
+							rows={2}
+							class="w-full bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl p-2.5 focus:outline-none focus:border-[var(--tg-button)] resize-none"
+						/>
+						<Show when={previewField() === 'addCounterText'}>
+							<div class="text-[12px] leading-relaxed text-[var(--tg-text)] whitespace-pre-line bg-[var(--tg-secondary-bg)] rounded-lg px-3 py-2 border border-[var(--tg-separator)]">
+								{formatCustomTextPreview(cfg.addCounterText)}
+							</div>
+						</Show>
+					</div>
+
+					{/* Minimal Add-Counter Completion Text */}
+					<div class="flex flex-col gap-1">
+						<div class="flex items-center justify-between gap-2">
+							<label class="text-[13.5px] font-semibold text-[var(--tg-text)]">
+								{t('customTextsSettings.addCounterCompleteText')}
+							</label>
+							<button
+								type="button"
+								onClick={() => togglePreview('addCounterCompleteText')}
+								class="text-[11px] font-medium text-[var(--tg-link)] flex items-center gap-0.5 active:opacity-70"
+							>
+								<span class="material-symbols-outlined text-[14px]">visibility</span>
+								<span>{t('customTextsSettings.livePreview')}</span>
+							</button>
+						</div>
+						<textarea
+							ref={(el) => {
+								fieldRefs.addCounterCompleteText = el;
+							}}
+							onFocus={() => setActiveField('addCounterCompleteText')}
+							value={cfg.addCounterCompleteText}
+							onInput={(e) => update('addCounterCompleteText', e.currentTarget.value)}
+							rows={2}
+							class="w-full bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl p-2.5 focus:outline-none focus:border-[var(--tg-button)] resize-none"
+						/>
+						<Show when={previewField() === 'addCounterCompleteText'}>
+							<div class="text-[12px] leading-relaxed text-[var(--tg-text)] whitespace-pre-line bg-[var(--tg-secondary-bg)] rounded-lg px-3 py-2 border border-[var(--tg-separator)]">
+								{formatCustomTextPreview(cfg.addCounterCompleteText)}
+							</div>
+						</Show>
+					</div>
+
 					<div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
 						<div class="flex flex-col gap-1">
 							<label class="text-[13px] font-semibold text-[var(--tg-text)]">
@@ -518,7 +493,6 @@ export const CustomTextsPage: Component = () => {
 							</label>
 							<input
 								type="text"
-								onFocus={() => setActiveField('silenceStartText')}
 								value={cfg.silenceStartText}
 								onInput={(e) => update('silenceStartText', e.currentTarget.value)}
 								class="w-full h-10 bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl px-3 focus:outline-none focus:border-[var(--tg-button)]"
@@ -531,7 +505,6 @@ export const CustomTextsPage: Component = () => {
 							</label>
 							<input
 								type="text"
-								onFocus={() => setActiveField('silenceEndText')}
 								value={cfg.silenceEndText}
 								onInput={(e) => update('silenceEndText', e.currentTarget.value)}
 								class="w-full h-10 bg-[var(--tg-secondary-bg)] border border-[var(--tg-separator)] text-[var(--tg-text)] text-[13px] rounded-xl px-3 focus:outline-none focus:border-[var(--tg-button)]"
@@ -561,6 +534,7 @@ export const CustomTextsPage: Component = () => {
 				<div class="fixed bottom-0 inset-x-0 p-4 bg-[var(--tg-header-bg)] backdrop-blur-xl border-t border-[var(--tg-separator)] z-40">
 					<div class="max-w-md mx-auto">
 						<button
+							type="button"
 							onClick={handleSave}
 							disabled={isSaving()}
 							class="tg-btn-primary w-full h-11 text-[15px] flex items-center justify-center gap-2"

@@ -496,29 +496,19 @@ export function buildInteractivePanelView(
 		return { text, reply_markup: { inline_keyboard: rows } };
 	}
 
-	// ── 2. ADD-COUNTER SUB-PANEL ──
+	// ── 2. ADD-COUNTER SUB-PANEL (Minimal & Clean) ──
 	if (view === 'addc') {
 		const targetLabel =
 			ac.requiredCount > 0
 				? `${ac.requiredCount} ${t('نفر', 'کسان', 'members')}`
 				: t('آزاد (بدون سقف)', 'آزاد (بې حده)', 'Open (0)');
-		const resetLabel =
-			ac.resetPeriodDays === 0
-				? t('دائمی', 'دایمي', 'Never')
-				: ac.resetPeriodDays === 1
-					? t('روزانه', 'ورځنی', 'Daily')
-					: ac.resetPeriodDays === 7
-						? t('هفتگی', 'اونیز', 'Weekly')
-						: `${ac.resetPeriodDays}d`;
-		const delLabel = ac.autoDeleteSec > 0 ? `${ac.autoDeleteSec}s` : t('خاموش', 'بند', 'OFF');
 
 		const text =
-			`➕ <b>${t('تنظیمات ادشمار و امتیاز دعوت', 'د اډشمېر او بلنې تنظیمات', 'Add-Counter & Invite Tracker')} — ${titleSafe}</b>\n\n` +
-			`• ${t('وضعیت ادشمار', 'د اډشمېر حالت', 'Status')}: <b>${onOff(ac.enabled, lang)}</b>\n` +
-			`• ${t('هدف دعوت هر عضو', 'د هر غړي هدف', 'Target per Member')}: <b>${targetLabel}</b>\n` +
-			`• ${t('الزام اد برای چت (اد اجباری)', 'د چټ لپاره اجباري بلنه', 'Force Add to Chat')}: <b>${onOff(ac.requireTargetToChat, lang)}</b>\n` +
-			`• ${t('آمار کل گروه', 'د ګروپ ټول اډونه', 'Group Total Adds')}: <b>${ctx.addCounterStats.totalGroupAdds}</b> (${ctx.addCounterStats.trackedUsers} ${t('کاربر', 'کاروونکي', 'users')} • ${ctx.addCounterStats.completedUsers} ${t('تکمیل', 'بشپړ', 'done')})\n\n` +
-			`${t('از دکمه‌های شیشه‌ای زیر تمام گزینه‌های ادشمار را کنترل کنید:', 'له لاندې شیشه‌يي تڼیو څخه د اډشمېر ټولې برخې کنټرول کړئ:', 'Configure every Add-Counter rule directly below:')}`;
+			`➕ <b>${t('ادشمار', 'اډشمېر', 'Add-Counter')} — ${titleSafe}</b>\n\n` +
+			`• ${t('وضعیت', 'حالت', 'Status')}: <b>${onOff(ac.enabled, lang)}</b>\n` +
+			`• ${t('هدف دعوت', 'د بلنې هدف', 'Target')}: <b>${targetLabel}</b>\n` +
+			`• ${t('اد اجباری چت', 'اجباري چټ', 'Force Add')}: <b>${onOff(ac.requireTargetToChat, lang)}</b>\n` +
+			`• ${t('آمار کل', 'ټول اډونه', 'Total Adds')}: <b>${ctx.addCounterStats.totalGroupAdds}</b> (${ctx.addCounterStats.trackedUsers} ${t('نفر', 'کسان', 'users')})`;
 
 		const rows: PanelInlineButton[][] = [
 			[
@@ -529,16 +519,6 @@ export function buildInteractivePanelView(
 				{
 					text: `${ac.requireTargetToChat ? '🔒' : '🔓'} ${t('اد اجباری چت', 'اجباري چټ', 'Force Add')}`,
 					callback_data: cb('ac:t:req'),
-				},
-			],
-			[
-				{
-					text: `${ac.sendProgressMessage ? '💬' : '🔇'} ${t('پیام پیشرفت', 'د پرمختګ پیغام', 'Progress Msg')}`,
-					callback_data: cb('ac:t:prg'),
-				},
-				{
-					text: `${ac.sendCompletionMessage ? '🎉' : '🔇'} ${t('پیام تبریک', 'د مبارکۍ پیغام', 'Complete Msg')}`,
-					callback_data: cb('ac:t:cmp'),
 				},
 			],
 			[
@@ -555,6 +535,60 @@ export function buildInteractivePanelView(
 				{ text: ac.requiredCount === 5 ? '• 5 •' : '5', callback_data: cb('ac:set:5') },
 				{ text: ac.requiredCount === 10 ? '• 10 •' : '10', callback_data: cb('ac:set:10') },
 				{ text: ac.requiredCount === 20 ? '• 20 •' : '20', callback_data: cb('ac:set:20') },
+			],
+			[
+				{
+					text: t('🏆 برترین‌ها', '🏆 غوره بلونکي', '🏆 Leaderboard'),
+					callback_data: cb('v:ac_top'),
+				},
+				{
+					text: t('✏️ متن پیام', '✏️ پیغام متن', '✏️ Edit Message'),
+					callback_data: cb('pr:addCounterText'),
+				},
+			],
+			[
+				{
+					text: t('⚙️ تنظیمات پیشرفته', '⚙️ پرمختللي تنظیمات', '⚙️ Advanced'),
+					callback_data: cb('v:addc_adv'),
+				},
+				{
+					text: t('♻️ ریست آمار', '♻️ شمېر صفرول', '♻️ Reset'),
+					callback_data: cb('v:ac_rst'),
+				},
+			],
+			backRow,
+		];
+
+		return { text, reply_markup: { inline_keyboard: rows } };
+	}
+
+	// ── 2a. ADD-COUNTER ADVANCED SUB-PANEL ──
+	if (view === 'addc_adv') {
+		const resetLabel =
+			ac.resetPeriodDays === 0
+				? t('دائمی', 'دایمي', 'Never')
+				: ac.resetPeriodDays === 1
+					? t('روزانه', 'ورځنی', 'Daily')
+					: ac.resetPeriodDays === 7
+						? t('هفتگی', 'اونیز', 'Weekly')
+						: `${ac.resetPeriodDays}d`;
+		const delLabel = ac.autoDeleteSec > 0 ? `${ac.autoDeleteSec}s` : t('خاموش', 'بند', 'OFF');
+
+		const text =
+			`⚙️ <b>${t('تنظیمات پیشرفته ادشمار', 'د اډشمېر پرمختللي تنظیمات', 'Advanced Add-Counter')} — ${titleSafe}</b>\n\n` +
+			`• ${t('حذف خودکار پیام', 'اتومات حذف', 'Auto-Delete')}: <b>${delLabel}</b>\n` +
+			`• ${t('ریست دوره‌ای', 'دوره‌يي ریسیټ', 'Reset Cycle')}: <b>${resetLabel}</b>`;
+
+		const rows: PanelInlineButton[][] = [
+			[
+				{
+					text: `${ac.sendProgressMessage ? '💬' : '🔇'} ${t('پیام پیشرفت', 'د پرمختګ پیغام', 'Progress Msg')}`,
+					callback_data: cb('ac:t:prg'),
+				},
+				{
+					text: `${ac.sendCompletionMessage ? '🎉' : '🔇'} ${t('پیام تبریک', 'د مبارکۍ پیغام', 'Complete Msg')}`,
+					callback_data: cb('ac:t:cmp'),
+				},
 			],
 			[
 				{
@@ -588,21 +622,11 @@ export function buildInteractivePanelView(
 			],
 			[
 				{
-					text: t('🏆 جدول برترین‌ها', '🏆 غوره بلونکي', '🏆 Leaderboard'),
-					callback_data: cb('v:ac_top'),
+					text: t('🔙 بازگشت به ادشمار', '🔙 اډشمېر ته ستنېدل', '🔙 Back to Add-Counter'),
+					callback_data: cb('v:addc'),
 				},
-				{
-					text: t('✏️ ویرایش متن ادشمار', '✏️ د اډشمېر متن سمول', '✏️ Edit Add Text'),
-					callback_data: cb('pr:addCounterText'),
-				},
+				{ text: t('❌ بستن', '❌ تړل', '❌ Close'), callback_data: cb('close') },
 			],
-			[
-				{
-					text: t('♻️ صفر کردن آمار کل گروه', '♻️ د ټول ګروپ شمېر صفرول', '♻️ Reset All Group Adds'),
-					callback_data: cb('v:ac_rst'),
-				},
-			],
-			backRow,
 		];
 
 		return { text, reply_markup: { inline_keyboard: rows } };

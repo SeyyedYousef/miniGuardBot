@@ -3605,6 +3605,9 @@ async function applyInteractivePanelCallback(params: {
 			else if (flag === 'bot') acCfg.ignoreBots = !acCfg.ignoreBots;
 			else if (flag === 'adm') acCfg.countAdmins = !acCfg.countAdmins;
 			else if (flag === 'lnk') acCfg.countInviteLinks = !acCfg.countInviteLinks;
+			if (flag !== 'en' && flag !== 'req') {
+				nextView = 'addc_adv';
+			}
 			full.add_counter = { ...acCfg };
 			syncAddCounterAndMandatory(settings, 'add_counter');
 			savePersistentStore();
@@ -3627,6 +3630,7 @@ async function applyInteractivePanelCallback(params: {
 			savePersistentStore();
 			toastText = t(`🎯 هدف ادشمار: ${val}`, `🎯 د اډشمېر هدف: ${val}`, `🎯 Target set to ${val}`);
 		} else if (parts[1] === 'del') {
+			nextView = 'addc_adv';
 			const cycle = [0, 15, 30, 45, 60, 120];
 			const idx = cycle.indexOf(acCfg.autoDeleteSec);
 			acCfg.autoDeleteSec = cycle[(idx + 1) % cycle.length];
@@ -3639,6 +3643,7 @@ async function applyInteractivePanelCallback(params: {
 				`⏱ Auto-delete: ${acCfg.autoDeleteSec}s`,
 			);
 		} else if (parts[1] === 'rday') {
+			nextView = 'addc_adv';
 			const cycle = [0, 1, 7, 30];
 			const idx = cycle.indexOf(acCfg.resetPeriodDays);
 			acCfg.resetPeriodDays = cycle[(idx + 1) % cycle.length];
@@ -4053,6 +4058,13 @@ async function handlePendingPromptInput(params: {
 	recordGroupAuditLog(settings, `ویرایش مستقیم از پنل شیشه‌ای (${pending.fieldKey})`, {}, userId);
 	savePersistentStore();
 
+	// Clean up previous prompt message so chat stays tidy
+	if (pending.panelMessageId) {
+		await telegram
+			.deleteMessage(pending.panelChatId, pending.panelMessageId, token)
+			.catch(() => {});
+	}
+
 	const snap = buildPanelSnapshot(settings, inPrivateChat, childBotMeta);
 	const view = buildInteractivePanelView(snap, pending.returnView);
 	await telegram.sendMessage(
@@ -4126,7 +4138,23 @@ async function handlePrivateChatMessage(params: {
 		const startArg = normalizedCmd.slice(6).trim();
 		if (startArg.startsWith('panel_')) {
 			const reqGroupId = startArg.slice('panel_'.length).trim();
-			const targetSettings = reqGroupId ? findRuntimeGroupByIdOrChatId(reqGroupId) : boundSettings;
+			// Look up ONLY existing groups so forged deep links never create phantom groups in memory
+			let targetSettings: GroupRuntimeSettings | null = null;
+			if (reqGroupId) {
+				const managed = managedGroupsStore.get(reqGroupId);
+				if (managed) {
+					targetSettings = getGroupSettings(managed.telegram_chat_id, managed.title);
+				} else {
+					for (const [, g] of groupsStore.entries()) {
+						if (g.groupId === reqGroupId || String(g.chatId) === reqGroupId) {
+							targetSettings = g;
+							break;
+						}
+					}
+				}
+			} else {
+				targetSettings = boundSettings;
+			}
 			if (targetSettings) {
 				const allowed = await checkIsAdminWithFallbackRefresh(
 					targetSettings.chatId,

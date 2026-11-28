@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@solidjs/testing-library';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { groupApi } from '@/shared/api/bot-management.js';
 import { AddCounterPage } from './AddCounterPage.js';
 
@@ -19,6 +19,10 @@ vi.mock('@/shared/api/bot-management.js', () => ({
 }));
 
 describe('AddCounterPage', () => {
+	afterEach(() => {
+		cleanup();
+	});
+
 	beforeEach(() => {
 		vi.clearAllMocks();
 		(groupApi.getSettings as any).mockResolvedValue({
@@ -95,5 +99,14 @@ describe('AddCounterPage', () => {
 			}),
 			2,
 		);
+	});
+
+	it('keeps advanced settings collapsed by default and expands cleanly on click', async () => {
+		render(() => <AddCounterPage />);
+		const advBtn = await screen.findByRole('button', { name: /تنظیمات پیشرفته/ });
+		expect(screen.queryByText('/myadds')).not.toBeInTheDocument();
+
+		fireEvent.click(advBtn);
+		expect(await screen.findByText('/myadds')).toBeInTheDocument();
 	});
 });
